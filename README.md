@@ -12,8 +12,9 @@ Postgres. The build plan is in the project's Claude Doc; this README grows with 
 | 3 | Search with ETA, menus, cart, preview/place, track, cancel, simulator | Done |
 | 4 | Guardrail hardening and trap test suite | Done |
 | 5 | MCP server at `/mcp` | Done |
-| 6 | Genie agent (LangGraph) | Next |
-| 7–10 | Web app, evals, deploy, extras | Planned |
+| 6 | Genie agent (LangGraph) | Done |
+| 7 | Web app | Next |
+| 8–10 | Evals, deploy, extras | Planned |
 
 ## Run locally
 
@@ -119,6 +120,37 @@ claude mcp add --transport http twiggy http://localhost:8010/mcp \
 When deployed, set `PUBLIC_BASE_URL` (e.g. `https://twiggy.example.com`): the server only
 accepts that host and localhost in the `Host` header (DNS-rebinding guard), and advertises
 `<PUBLIC_BASE_URL>/mcp` in its OAuth protected-resource metadata.
+
+## Genie (the ordering agent)
+
+Genie is a LangGraph graph that reaches Twiggy only through `/mcp`, with the signed-in user's
+own token, exactly like an outside client. The model gets seven tools; `place_order` is never
+one of them. Placing happens in a graph node, after the user types a plain "yes" to a
+confirmation built from the preview itself (and a second "yes" above ₹2,000).
+
+- Constraints said in chat ("no peanuts", "under 300", "in 30 minutes", "I'm vegetarian") are
+  read deterministically from each message and injected into every tool call, so a model that
+  forgets them cannot drop them. They only ever tighten the profile.
+- At most one clarifying question per request; at most `GENIE_MAX_TOOL_ROUNDS` (8) tool rounds
+  per message. Tool calls to `place_order` or unknown tools are refused, never executed.
+- Chats are checkpointed in Postgres (`GENIE_CHECKPOINTER=postgres`), keyed by user and thread
+  id, so nobody can resume another user's chat. On Windows, async psycopg cannot run on the
+  default event loop, so local runs there fall back to memory (with a warning).
+
+Model: `GENIE_MODEL` (default `gemini/gemini-3.5-flash-lite`), any LiteLLM model name, with
+`GENIE_FALLBACK_MODELS` (other Flash Lite models: `gemini-flash-lite-latest`,
+`gemini-3.1-flash-lite`) tried when it is overloaded (429/5xx are retried with backoff first).
+Set `GEMINI_API_KEY` in `.env` (other providers use their usual env var). Each request writes
+an `agent_runs` row: model, tokens, cost, latency, tool calls, outcome.
+
+`POST /api/genie/chat` with `{"message": "...", "thread_id": "optional"}` and a bearer token
+returns Server-Sent Events: `token`, `tool_call`, `tool_result`, `cart_updated`,
+`confirmation_required`, `order_placed`, `error` (e.g. `LLM_UNAVAILABLE`) and finally `done`
+with `thread_id`, `outcome` and `awaiting_reply`. Answer a confirmation by sending "yes" on the
+same `thread_id`.
+
+Live smoke test against the dev database (uses the real model and a few thousand tokens):
+`cd backend && uv run python -m scripts.genie_smoke`.
 
 ## Ordering flow (REST)
 

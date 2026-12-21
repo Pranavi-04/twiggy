@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -43,6 +44,30 @@ class Settings(BaseSettings):
     public_base_url: str = "http://localhost:8010"
     # Extra Host header values to accept on /mcp, e.g. "twiggy.example.com" behind a proxy.
     mcp_allowed_hosts: list[str] = []
+
+    # Genie, the ordering agent. Any LiteLLM model name works. Gemini's key is read from
+    # GEMINI_API_KEY here and passed to LiteLLM explicitly; other providers use their usual
+    # env vars (GROQ_API_KEY, OPENAI_API_KEY, ...).
+    genie_enabled: bool = True
+    genie_model: str = "gemini/gemini-3.5-flash-lite"
+    # Tried in order when the main model is overloaded or failing (429/5xx, timeouts).
+    genie_fallback_models: list[str] = [
+        "gemini/gemini-flash-lite-latest",
+        "gemini/gemini-3.1-flash-lite",
+    ]
+    genie_llm_retries: int = 2  # per model, with backoff, for 429/503-style errors
+    gemini_api_key: str = ""
+    genie_max_tool_rounds: int = 8  # model -> tools round trips per user message
+    genie_llm_timeout_seconds: float = 60.0
+    # "postgres" keeps chats across restarts; "memory" for local runs without psycopg.
+    genie_checkpointer: Literal["postgres", "memory"] = "postgres"
+    # USD per million tokens (prompt, completion), for the agent_runs cost column.
+    genie_prices_per_mtok: dict[str, tuple[float, float]] = {
+        "gemini/gemini-2.5-flash": (0.30, 2.50),
+        "gemini/gemini-2.5-flash-lite": (0.10, 0.40),
+        "groq/llama-3.3-70b-versatile": (0.59, 0.79),
+        "openai/gpt-4.1-mini": (0.40, 1.60),
+    }
 
     # Trust X-Forwarded-For for the client IP (set true behind Render/Fly/Railway proxies).
     trust_proxy_headers: bool = False

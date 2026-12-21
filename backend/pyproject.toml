@@ -15,6 +15,11 @@ dependencies = [
     "pwdlib[argon2]>=0.4.2",
     "email-validator>=2.4.0",
     "mcp>=2.4,<3",
+    "langgraph>=1.3.5,<2",
+    "langgraph-checkpoint-postgres>=3.3.0,<4",
+    "psycopg[binary]>=3.3.10,<4",
+    "litellm>=1.114.2,<2",
+    "sse-starlette>=4.0.1,<5",
 ]
 
 [dependency-groups]

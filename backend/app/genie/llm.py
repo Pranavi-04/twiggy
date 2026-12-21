@@ -1,0 +1,223 @@
+"""The model behind Genie, behind a small protocol so tests can script it.
+
+Messages and tools use the OpenAI chat format, which LiteLLM speaks for every provider.
+"""
+
+import asyncio
+import json
+import logging
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from app.config import Settings, get_settings
+
+log = logging.getLogger(__name__)
+_sleep = asyncio.sleep  # patched in tests
+
+Message = dict[str, Any]
+OnToken = Callable[[str], None]
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+    raw_arguments: str = ""
+
+    def as_message_part(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": self.raw_arguments or json.dumps(self.arguments),
+            },
+        }
+
+
+@dataclass
+class LLMReply:
+    content: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float = 0.0
+    model: str = ""
+
+
+class LLMUnavailable(Exception):
+    """The provider could not be reached or refused us (no key, quota, outage)."""
+
+
+class LLM(Protocol):
+    model: str
+
+    async def complete(
+        self, messages: list[Message], tools: list[dict[str, Any]] | None, on_token: OnToken
+    ) -> LLMReply: ...
+
+
+def price_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    """Cost from the configured price table (USD per million tokens)."""
+    prices = get_settings().genie_prices_per_mtok.get(model)
+    if not prices:
+        return 0.0
+    return (prompt_tokens * prices[0] + completion_tokens * prices[1]) / 1_000_000
+
+
+def _parse_args(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {"__invalid_json__": raw[:200]}
+    return value if isinstance(value, dict) else {"__invalid_json__": raw[:200]}
+
+
+class LiteLLMClient:
+    """Streams from any LiteLLM-supported provider. The model comes from config; overloaded or
+    failing models are retried with backoff, then the fallback models are tried in order."""
+
+    def __init__(self, model: str | None = None, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        self.model = model or self.settings.genie_model
+        self.models = [self.model, *self.settings.genie_fallback_models]
+
+    def _api_key(self, model: str) -> str | None:
+        if model.startswith("gemini/") and self.settings.gemini_api_key:
+            return self.settings.gemini_api_key
+        return None  # LiteLLM reads the provider's own env var
+
+    async def complete(
+        self, messages: list[Message], tools: list[dict[str, Any]] | None, on_token: OnToken
+    ) -> LLMReply:
+        last_error = "no model configured"
+        for model in self.models:
+            for attempt in range(self.settings.genie_llm_retries + 1):
+                emitted = False
+
+                def tracked(text: str) -> None:
+                    nonlocal emitted
+                    emitted = True
+                    on_token(text)
+
+                try:
+                    return await self._complete_once(model, messages, tools, tracked)
+                except Exception as exc:  # provider boundary
+                    last_error = f"{model}: {type(exc).__name__}: {str(exc)[:200]}"
+                    log.warning("Genie LLM call failed (attempt %d) %s", attempt + 1, last_error)
+                    if emitted:  # the user already saw part of a reply: do not repeat it
+                        raise LLMUnavailable(last_error) from exc
+                    if not _retryable(exc):
+                        break  # e.g. bad key or unknown model: try the next model
+                    await _sleep(0.5 * 3**attempt)
+        raise LLMUnavailable(last_error)
+
+    async def _complete_once(
+        self,
+        model: str,
+        messages: list[Message],
+        tools: list[dict[str, Any]] | None,
+        on_token: OnToken,
+    ) -> LLMReply:
+        import litellm  # heavy import, only when Genie actually talks to a model
+
+        stream = await litellm.acompletion(
+            model=model,
+            messages=messages,
+            tools=tools or None,
+            temperature=0,
+            stream=True,
+            stream_options={"include_usage": True},
+            timeout=self.settings.genie_llm_timeout_seconds,
+            api_key=self._api_key(model),
+            drop_params=True,  # e.g. newer Gemini models reject temperature
+        )
+        chunks = []
+        async for chunk in stream:
+            chunks.append(chunk)
+            choices = getattr(chunk, "choices", None) or []
+            delta = getattr(choices[0], "delta", None) if choices else None
+            text = getattr(delta, "content", None) if delta else None
+            if text:
+                on_token(text)
+        full = litellm.stream_chunk_builder(chunks, messages=messages)
+        if full is None:
+            raise RuntimeError("the model returned nothing")
+
+        msg = full.choices[0].message  # type: ignore[union-attr]
+        calls = [
+            ToolCall(
+                id=tc.id or f"call_{i}",
+                name=tc.function.name or "",
+                arguments=_parse_args(tc.function.arguments),
+                raw_arguments=tc.function.arguments or "",
+            )
+            for i, tc in enumerate(getattr(msg, "tool_calls", None) or [])
+        ]
+        usage = getattr(full, "usage", None)
+        prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion = int(getattr(usage, "completion_tokens", 0) or 0)
+        cost = price_usd(model, prompt, completion)
+        if not cost:
+            try:  # LiteLLM may know prices the table lacks; unknown models must not crash
+                cost = float(litellm.completion_cost(completion_response=full, model=model))
+            except Exception:
+                cost = 0.0
+        return LLMReply(
+            content=msg.content or "",
+            tool_calls=calls,
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            cost_usd=cost,
+            model=model,
+        )
+
+
+def _retryable(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status == 429 or status >= 500
+    name = type(exc).__name__
+    return any(
+        k in name
+        for k in ("RateLimit", "ServiceUnavailable", "InternalServer", "Timeout", "APIConnection")
+    )
+
+
+# --- Tests ----------------------------------------------------------------------------------
+
+Step = LLMReply | Callable[[list[Message], list[dict[str, Any]] | None], LLMReply] | Exception
+
+
+class ScriptedLLM:
+    """Replays a script, one step per model call. A step may be a reply, a function of the
+    messages and tools (to pick ids from earlier tool results), or an exception to raise.
+    Every call is recorded for assertions."""
+
+    model = "scripted"
+
+    def __init__(self, steps: Sequence[Step]) -> None:
+        self.steps = list(steps)
+        self.calls: list[tuple[list[Message], list[dict[str, Any]] | None]] = []
+
+    async def complete(
+        self, messages: list[Message], tools: list[dict[str, Any]] | None, on_token: OnToken
+    ) -> LLMReply:
+        self.calls.append(([dict(m) for m in messages], tools))
+        if not self.steps:
+            reply = LLMReply(content="(end of script)")
+        else:
+            step = self.steps.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            reply = step(messages, tools) if callable(step) else step
+        for word in reply.content.split(" "):
+            if word:
+                on_token(word + " ")
+        reply.prompt_tokens = reply.prompt_tokens or 100
+        reply.completion_tokens = reply.completion_tokens or 10
+        return reply

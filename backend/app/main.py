@@ -13,16 +13,23 @@ from app.api import api_router
 from app.config import get_settings
 from app.db import SessionLocal, get_session
 from app.errors import http_error, install_error_handlers
+from app.genie.llm import LiteLLMClient
+from app.genie.service import Genie, open_checkpointer
 from app.mcp_server import mcp, mcp_app
 from app.services.simulator import run_simulator
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
     stop = asyncio.Event()
     task = None
-    async with mcp.session_manager.run():  # required, or every /mcp call fails
-        if get_settings().simulator_enabled:
+    async with contextlib.AsyncExitStack() as stack:
+        await stack.enter_async_context(mcp.session_manager.run())  # or every /mcp call fails
+        if settings.genie_enabled:
+            checkpointer = await stack.enter_async_context(open_checkpointer(settings))
+            app.state.genie = Genie(LiteLLMClient(), checkpointer, settings)
+        if settings.simulator_enabled:
             task = asyncio.create_task(run_simulator(SessionLocal, stop))
         yield
         stop.set()
@@ -31,7 +38,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 await task
 
 
-app = FastAPI(title="Twiggy", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="Twiggy", version="0.6.0", lifespan=lifespan)
 install_error_handlers(app)
 app.include_router(api_router, prefix="/api")
 
