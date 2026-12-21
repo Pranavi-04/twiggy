@@ -8,8 +8,9 @@ Postgres. The build plan is in the project's Claude Doc; this README grows with 
 | Phase | Scope | State |
 |---|---|---|
 | 1 | Skeleton, schema, dataset seed, injection scan | Done |
-| 2 | Auth, profile, `/api/eval/token` | Next |
-| 3–10 | Commerce, guardrails, MCP, Genie, web, evals, deploy, extras | Planned |
+| 2 | Auth, profile, tokens, `/api/eval/token` | Done |
+| 3 | Commerce services and order simulator | Next |
+| 4–10 | Guardrails, MCP, Genie, web, evals, deploy, extras | Planned |
 
 ## Run locally
 
@@ -32,6 +33,30 @@ uv run python -m app.seed.load_dataset   # prints the injection scan; writes dat
 uv run pytest                            # uses the twiggy_test database
 uv run ruff check . && uv run mypy app
 ```
+
+## Getting a token
+
+Graders and scripts: one call creates a fresh user with the given profile (placed at the city
+centre) and returns a bearer token that works for every endpoint and, from phase 5, for `/mcp`.
+
+```sh
+curl -X POST localhost:8010/api/eval/token -H 'Content-Type: application/json' \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":300}'
+curl localhost:8010/api/me -H "Authorization: Bearer <token>"
+```
+
+- `diet`: veg, egg, jain or nonveg (also accepts "vegetarian", "eggetarian", "non-veg").
+- `allergens`: list or comma-separated string. Known: dairy, gluten, soy, peanut, tree_nut, egg,
+  shellfish. "nuts" means peanut and tree_nut. Other words (e.g. "fish") are kept as custom
+  allergens and matched against dish names.
+- `city`: Bengaluru, Mumbai, Delhi, Hyderabad, Chennai or Pune (common old names accepted).
+- `budget`: optional, in rupees.
+
+People: `POST /api/auth/signup` or `/api/auth/login` returns a web token; `POST /api/me/mcp-tokens`
+mints a personal token for Claude Desktop or Cursor, listed at `GET /api/me/tokens` and revoked
+with `DELETE /api/me/tokens/{id}`. Tokens are random (`twg_...`); only their SHA-256 is stored.
+
+Errors always look like `{"error": {"code": "...", "message": "...", "hint": "..."}}`.
 
 ## Dataset notes (checked against `backend/data/twiggy_genie_v1`)
 

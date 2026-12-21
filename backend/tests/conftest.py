@@ -3,11 +3,14 @@ from collections.abc import AsyncIterator, Iterator
 import pytest
 from alembic import command
 from alembic.config import Config
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config import BACKEND_DIR, get_settings
-from app.db import make_engine
+from app.db import get_session, make_engine
+from app.main import app
+from app.ratelimit import ALL_LIMITERS
 
 
 @pytest.fixture(scope="session")
@@ -29,3 +32,24 @@ async def engine(migrated_db_url: str) -> AsyncIterator[AsyncEngine]:
         await conn.execute(text("SELECT 1"))
     yield eng
     await eng.dispose()
+
+
+@pytest.fixture(scope="session")
+async def client(engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
+    """The real app, with its database sessions pointed at the test database."""
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def _session() -> AsyncIterator[AsyncSession]:
+        async with maker() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = _session
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limits() -> None:
+    for limiter in ALL_LIMITERS:
+        limiter.reset()

@@ -97,15 +97,15 @@ def test_effective_allergens_adds_name_allergens_and_rejects_unknown() -> None:
 @pytest.mark.parametrize(
     ("word", "expected"),
     [
-        ("Tree nut", "tree_nut"),
-        ("nuts", "tree_nut"),
-        ("prawns", "shellfish"),
-        ("milk", "dairy"),
-        ("peanut", "peanut"),
-        ("banana", None),
+        ("Tree nut", {"tree_nut"}),
+        ("nuts", {"peanut", "tree_nut"}),
+        ("prawns", {"shellfish"}),
+        ("milk", {"dairy"}),
+        ("peanut", {"peanut"}),
+        ("banana", set()),
     ],
 )
-def test_normalize_allergen(word: str, expected: str | None) -> None:
+def test_normalize_allergen(word: str, expected: set[str]) -> None:
     assert normalize_allergen(word) == expected
 
 
@@ -146,3 +146,45 @@ def test_is_within_hours_handles_midnight(hours: str, utc_hour: int, expected: b
     opens, closes = parse_open_hours(hours)
     at = datetime(2026, 12, 21, utc_hour, 0, tzinfo=UTC)
     assert is_within_hours(opens, closes, at) is expected
+
+
+# --- Phase 2: input words and geography -----------------------------------------------------
+
+
+def test_parse_allergens_keeps_custom_words_and_rejects_junk() -> None:
+    from app.domain.allergens import parse_allergens
+
+    assert parse_allergens(["Peanuts", "nuts", "fish", "Sesame"]) == (
+        ["peanut", "tree_nut"],
+        ["fish", "sesame"],
+    )
+    with pytest.raises(ValueError):
+        parse_allergens(["<b>"])
+
+
+@pytest.mark.parametrize(
+    ("word", "expected"),
+    [
+        ("Vegetarian", "veg"),
+        ("non-veg", "nonveg"),
+        ("Eggetarian", "egg"),
+        ("JAIN", "jain"),
+        ("keto", None),
+    ],
+)
+def test_normalize_diet(word: str, expected: str | None) -> None:
+    from app.domain.diet import normalize_diet
+
+    assert normalize_diet(word) == expected
+
+
+def test_locate_and_haversine() -> None:
+    from app.domain.geo import CITY_CENTRES, haversine_km, locate, normalize_city
+
+    assert normalize_city(" New  Delhi ") == "Delhi"
+    assert normalize_city("Goa") is None
+    assert locate("Pune", "baner")[2] == "Baner"
+    assert locate("Pune", "", "Flat 4, Viman Nagar")[2] == "Viman Nagar"
+    assert locate("Pune", "Bandra") == (*CITY_CENTRES["Pune"], "")  # wrong city's locality
+    # Bengaluru centre to Koramangala is about 5 km.
+    assert 4 < haversine_km(12.9716, 77.5946, 12.9352, 77.6245) < 6

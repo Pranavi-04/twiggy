@@ -96,15 +96,38 @@ def infer_allergens(text: str) -> set[str]:
     return {allergen for allergen, pattern in _PATTERNS.items() if pattern.search(text)}
 
 
-def normalize_allergen(word: str) -> str | None:
-    """Map a user or client word (\"nuts\", \"Tree nut\", \"prawns\") to the vocabulary."""
-    w = word.strip().lower().replace("-", " ")
+_CUSTOM_WORD = re.compile(r"^[a-z][a-z ]{1,29}$")
+
+
+def normalize_allergen(word: str) -> set[str]:
+    """Map a user or client word (\"nuts\", \"Tree nut\", \"prawns\") to the vocabulary.
+
+    Ambiguous words map to every allergen they could mean (\"nuts\" -> peanut and tree_nut).
+    Returns an empty set when the word is not recognised.
+    """
+    w = re.sub(r"[\s_-]+", " ", word.strip().lower())
     if w.replace(" ", "_") in ALLERGENS:
-        return w.replace(" ", "_")
-    if w in {"nut", "nuts"}:
-        return "tree_nut"
-    found = infer_allergens(w)
-    return next(iter(found)) if len(found) == 1 else None
+        return {w.replace(" ", "_")}
+    if w in {"nut", "nuts", "nut allergy"}:
+        return {"peanut", "tree_nut"}
+    return infer_allergens(w)
+
+
+def parse_allergens(words: list[str]) -> tuple[list[str], list[str]]:
+    """(known vocabulary allergens, custom words). Custom words are kept, never dropped: the
+    guardrails match them against dish names, so \"fish\" still keeps \"Fish Fry\" away.
+    Raises ValueError for a word that is neither known nor a plausible custom allergen."""
+    known: set[str] = set()
+    custom: set[str] = set()
+    for word in words:
+        if found := normalize_allergen(word):
+            known |= found
+            continue
+        w = re.sub(r"[\s_-]+", " ", word.strip().lower())
+        if not _CUSTOM_WORD.match(w):
+            raise ValueError(f"not a valid allergen: {word!r}")
+        custom.add(w)
+    return sorted(known), sorted(custom)
 
 
 def effective_allergens(declared: list[str], name: str) -> list[str]:

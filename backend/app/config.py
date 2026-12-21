@@ -14,6 +14,19 @@ class Settings(BaseSettings):
     dataset_dir: Path = BACKEND_DIR / "data" / "twiggy_genie_v1"
     reports_dir: Path = BACKEND_DIR / "data" / "reports"
 
+    # Token lifetimes in days. MCP tokens are long-lived but revocable from the profile.
+    web_token_days: int = 30
+    mcp_token_days: int = 365
+    eval_token_days: int = 7
+
+    # The graders' contract endpoint. Must stay enabled in the graded deploy.
+    eval_endpoint_enabled: bool = True
+    eval_rate_limit_per_minute: int = 60
+    login_rate_limit_per_minute: int = 10
+    signup_rate_limit_per_minute: int = 20
+    # Trust X-Forwarded-For for the client IP (set true behind Render/Fly/Railway proxies).
+    trust_proxy_headers: bool = False
+
 
 @lru_cache
 def get_settings() -> Settings:

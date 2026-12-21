@@ -22,7 +22,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-DIETS = ("veg", "egg", "jain", "nonveg")
+from app.domain.diet import DIETS
+
 VEG_TYPES = ("veg", "egg", "nonveg")
 ORDER_STATUSES = ("PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED")
 TOKEN_KINDS = ("web", "mcp", "eval")
@@ -64,10 +65,16 @@ class Profile(Base):
     name: Mapped[str] = mapped_column(String(120), default="", server_default="")
     city: Mapped[str] = mapped_column(String(60))
     address_line: Mapped[str] = mapped_column(Text, default="", server_default="")
+    locality: Mapped[str] = mapped_column(String(60), default="", server_default="")
     lat: Mapped[float] = mapped_column(Float)
     lng: Mapped[float] = mapped_column(Float)
     diet: Mapped[str] = mapped_column(String(10))
+    # Vocabulary allergens (dairy, peanut, ...). Matched against dish allergen lists.
     allergens: Mapped[list[str]] = mapped_column(ARRAY(Text), default=list, server_default="{}")
+    # Words outside the vocabulary ("fish"). Matched against dish names, never ignored.
+    custom_allergens: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), default=list, server_default="{}"
+    )
     budget_paise: Mapped[int | None] = mapped_column(Integer)
 
 
@@ -76,6 +83,10 @@ class AuthToken(Base):
     __table_args__ = (CheckConstraint(_in("kind", TOKEN_KINDS), name="kind_valid"),)
 
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)  # sha256 hex
+    # Public handle for listing and revoking; the hash itself is never sent to clients.
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), unique=True, default=uuid.uuid4, server_default=func.gen_random_uuid()
+    )
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True
     )

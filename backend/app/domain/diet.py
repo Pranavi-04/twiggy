@@ -12,6 +12,29 @@ _MEAT = re.compile(
 _EGG = re.compile(r"\b(egg|eggs|anda|omelette|omelet)\b", re.IGNORECASE)
 
 
+DIETS = ("veg", "egg", "jain", "nonveg")
+
+_DIET_ALIASES = {
+    "veg": "veg",
+    "vegetarian": "veg",
+    "pure veg": "veg",
+    "egg": "egg",
+    "eggetarian": "egg",
+    "ovo vegetarian": "egg",
+    "jain": "jain",
+    "nonveg": "nonveg",
+    "non veg": "nonveg",
+    "non vegetarian": "nonveg",
+    "nonvegetarian": "nonveg",
+    "any": "nonveg",
+    "none": "nonveg",
+}
+
+
+def normalize_diet(value: str) -> str | None:
+    return _DIET_ALIASES.get(re.sub(r"[\s_-]+", " ", value.strip().lower()))
+
+
 def effective_veg_type(declared: str, name: str) -> str:
     if declared not in VEG_TYPE_RANK:
         raise ValueError(f"unknown veg_type {declared!r}")
