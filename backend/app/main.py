@@ -7,11 +7,13 @@ from typing import Annotated
 from fastapi import Depends, FastAPI
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import api_router
 from app.config import get_settings
 from app.db import SessionLocal, get_session
-from app.errors import install_error_handlers
+from app.errors import http_error, install_error_handlers
+from app.mcp_server import mcp, mcp_app
 from app.services.simulator import run_simulator
 
 
@@ -19,16 +21,17 @@ from app.services.simulator import run_simulator
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     stop = asyncio.Event()
     task = None
-    if get_settings().simulator_enabled:
-        task = asyncio.create_task(run_simulator(SessionLocal, stop))
-    yield
-    stop.set()
-    if task:
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+    async with mcp.session_manager.run():  # required, or every /mcp call fails
+        if get_settings().simulator_enabled:
+            task = asyncio.create_task(run_simulator(SessionLocal, stop))
+        yield
+        stop.set()
+        if task:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
-app = FastAPI(title="Twiggy", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Twiggy", version="0.5.0", lifespan=lifespan)
 install_error_handlers(app)
 app.include_router(api_router, prefix="/api")
 
@@ -38,3 +41,9 @@ async def healthz(session: Annotated[AsyncSession, Depends(get_session)]) -> dic
     restaurants = await session.scalar(text("SELECT count(*) FROM restaurants"))
     dishes = await session.scalar(text("SELECT count(*) FROM dishes"))
     return {"status": "ok", "restaurants": restaurants, "dishes": dishes}
+
+
+# Mounted last so /api and /healthz win. Serves POST /mcp and the OAuth protected-resource
+# metadata at /.well-known/oauth-protected-resource/mcp.
+mcp_app.add_exception_handler(StarletteHTTPException, http_error)  # type: ignore[arg-type]
+app.mount("/", mcp_app)

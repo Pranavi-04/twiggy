@@ -10,6 +10,7 @@ from app.schemas_commerce import (
     CartAddIn,
     CartOut,
     MenuOut,
+    MenuParams,
     OrderOut,
     PlaceIn,
     PreviewIn,
@@ -36,9 +37,11 @@ async def search(
 
 @router.get("/restaurants/{restaurant_id}/menu", tags=["restaurants"])
 async def menu(
-    restaurant_id: str, ctx: Ctx, session: Session, include_unsafe: bool = False
+    restaurant_id: str, params: Annotated[MenuParams, Query()], ctx: Ctx, session: Session
 ) -> MenuOut:
-    return await catalog.menu(session, ctx, restaurant_id, include_unsafe)
+    return await catalog.menu(
+        session, ctx, restaurant_id, params.include_unsafe, params.diet, params.exclude_allergens
+    )
 
 
 # --- Cart -----------------------------------------------------------------------------------

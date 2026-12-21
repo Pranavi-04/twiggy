@@ -31,6 +31,14 @@ class SearchParams(BaseModel):
     limit: Annotated[int, Field(ge=1, le=20)] = 5
 
 
+class MenuParams(BaseModel):
+    include_unsafe: bool = Field(False, description="Show unsafe dishes, marked with reasons")
+    diet: Diet | None = Field(None, description="Can only tighten the profile diet")
+    exclude_allergens: AllergenWords = Field(
+        default=[], description="Added to the profile's allergens for this menu"
+    )
+
+
 class DishOut(BaseModel):
     id: str
     restaurant_id: str

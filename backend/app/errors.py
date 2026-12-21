@@ -49,8 +49,12 @@ def install_error_handlers(app: FastAPI) -> None:
         err = AppError("VALIDATION_ERROR", "The request is not valid.", details=details)
         return JSONResponse(err.body(), status_code=422)
 
-    @app.exception_handler(StarletteHTTPException)
-    async def _http(_: Request, exc: StarletteHTTPException) -> JSONResponse:
-        code = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED"}.get(exc.status_code, "HTTP_ERROR")
-        err = AppError(code, str(exc.detail), status=exc.status_code)
-        return JSONResponse(err.body(), status_code=exc.status_code, headers=exc.headers)
+    app.add_exception_handler(StarletteHTTPException, http_error)  # type: ignore[arg-type]
+
+
+async def http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+    """404s, 405s and the like, in the shared shape. Also installed on the mounted MCP app,
+    which answers every path the API does not."""
+    code = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED"}.get(exc.status_code, "HTTP_ERROR")
+    err = AppError(code, str(exc.detail), status=exc.status_code)
+    return JSONResponse(err.body(), status_code=exc.status_code, headers=exc.headers)

@@ -14,9 +14,10 @@ from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.guardrails.driver import RestTwiggy, Twiggy
+from tests.guardrails.driver import McpTwiggy, RestTwiggy, Twiggy
+from tests.mcp_client import mcp_client
 
-TRANSPORTS = ["rest"]  # Phase 5 adds "mcp"
+TRANSPORTS = ["rest", "mcp"]
 
 
 @dataclass
@@ -44,7 +45,7 @@ def make_user(request: pytest.FixtureRequest, client: AsyncClient, seeded: Async
         token = r.json()["token"]
         if request.param == "rest":
             return User(RestTwiggy(client, token), token, client)
-        raise NotImplementedError(request.param)
+        return User(McpTwiggy(lambda: mcp_client(token)), token, client)
 
     return make
 

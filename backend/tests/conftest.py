@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Iterator
 
 import pytest
@@ -7,10 +8,12 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app import db
 from app.clock import clock
 from app.config import BACKEND_DIR, get_settings
 from app.db import get_session, make_engine
 from app.main import app
+from app.mcp_server import mcp
 from app.ratelimit import ALL_LIMITERS
 from app.seed.load_dataset import load
 
@@ -46,8 +49,26 @@ async def client(engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
             yield session
 
     app.dependency_overrides[get_session] = _session
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+    # The MCP server opens its own sessions (it is not a FastAPI route), so point it here too,
+    # and start its session manager: ASGITransport does not run the app's lifespan.
+    original_maker = db.SessionLocal
+    db.SessionLocal = maker
+    started, stop = asyncio.Event(), asyncio.Event()
+
+    async def _serve_mcp() -> None:
+        # anyio cancel scopes must be entered and left by one task, and pytest-asyncio tears
+        # session fixtures down in another, so the manager lives in a task of its own.
+        async with mcp.session_manager.run():
+            started.set()
+            await stop.wait()
+
+    mcp_task = asyncio.create_task(_serve_mcp())
+    await started.wait()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as c:
         yield c
+    stop.set()
+    await mcp_task
+    db.SessionLocal = original_maker
     app.dependency_overrides.clear()
 
 

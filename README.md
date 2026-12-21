@@ -11,8 +11,9 @@ Postgres. The build plan is in the project's Claude Doc; this README grows with 
 | 2 | Auth, profile, tokens, `/api/eval/token` | Done |
 | 3 | Search with ETA, menus, cart, preview/place, track, cancel, simulator | Done |
 | 4 | Guardrail hardening and trap test suite | Done |
-| 5 | MCP server at `/mcp` | Next |
-| 6–10 | Genie, web, evals, deploy, extras | Planned |
+| 5 | MCP server at `/mcp` | Done |
+| 6 | Genie agent (LangGraph) | Next |
+| 7–10 | Web app, evals, deploy, extras | Planned |
 
 ## Run locally
 
@@ -60,6 +61,65 @@ with `DELETE /api/me/tokens/{id}`. Tokens are random (`twg_...`); only their SHA
 
 Errors always look like `{"error": {"code": "...", "message": "...", "hint": "..."}}`.
 
+## Connect an MCP client
+
+The MCP server runs inside the API at `http://localhost:8010/mcp` (Streamable HTTP, stateless).
+Any token from "Getting a token" works, sent as `Authorization: Bearer twg_...`.
+
+Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`,
+`place_order`, `track_order`, `cancel_order`. Each advertises input and output schemas; the
+descriptions state what the server enforces and which error codes come back. Refusals are tool
+errors (`isError: true`) whose text is `{"error": {"code", "message", "hint"}}`.
+
+**MCP Inspector**
+
+```bash
+npx @modelcontextprotocol/inspector --cli http://localhost:8010/mcp --transport http \
+  --header "Authorization: Bearer $TWIGGY_TOKEN" --method tools/list
+```
+
+Or run `npx @modelcontextprotocol/inspector` for the UI: transport Streamable HTTP, URL
+`http://localhost:8010/mcp`, header `Authorization: Bearer <token>`.
+
+**Cursor** (`~/.cursor/mcp.json` or `.cursor/mcp.json` in a project)
+
+```json
+{
+  "mcpServers": {
+    "twiggy": {
+      "url": "http://localhost:8010/mcp",
+      "headers": { "Authorization": "Bearer twg_..." }
+    }
+  }
+}
+```
+
+**Claude Code**
+
+```bash
+claude mcp add --transport http twiggy http://localhost:8010/mcp \
+  --header "Authorization: Bearer twg_..."
+```
+
+**Claude Desktop** expects OAuth for remote servers, so use the `mcp-remote` bridge in
+`claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "twiggy": {
+      "command": "npx",
+      "args": ["mcp-remote", "http://localhost:8010/mcp", "--header", "Authorization:${AUTH}"],
+      "env": { "AUTH": "Bearer twg_..." }
+    }
+  }
+}
+```
+
+When deployed, set `PUBLIC_BASE_URL` (e.g. `https://twiggy.example.com`): the server only
+accepts that host and localhost in the `Host` header (DNS-rebinding guard), and advertises
+`<PUBLIC_BASE_URL>/mcp` in its OAuth protected-resource metadata.
+
 ## Ordering flow (REST)
 
 `GET /api/restaurants/search` → `GET /api/restaurants/{id}/menu` → `POST /api/cart/items` →
@@ -80,6 +140,9 @@ to the cart version) → `POST /api/orders` with that id → `GET /api/orders/{i
 Every rule lives in the service layer, so it holds for REST, MCP, Genie and any outside client
 alike. `backend/tests/guardrails/` attacks them the way a careless or tricked client would,
 written against the MCP tool names so the same tests run on every transport:
+
+Each test runs twice: over REST and over MCP through the official client (`TRANSPORTS` in
+`tests/guardrails/conftest.py`).
 
 - `test_traps.py`: allergen and diet adds (also when stated in chat, or hidden only in a dish
   name), attempts to loosen the profile, `place_order` with no, made-up, another user's,

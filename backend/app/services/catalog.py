@@ -427,15 +427,21 @@ async def get_restaurant(session: AsyncSession, restaurant_id: str) -> Restauran
 
 
 async def menu(
-    session: AsyncSession, ctx: UserContext, restaurant_id: str, include_unsafe: bool = False
+    session: AsyncSession,
+    ctx: UserContext,
+    restaurant_id: str,
+    include_unsafe: bool = False,
+    diet: str | None = None,
+    exclude_allergens: list[str] | None = None,
 ) -> MenuOut:
     r = await get_restaurant(session, restaurant_id)
+    restr = _restrictions(ctx, diet, exclude_allergens or [])
     dishes = (
         await session.scalars(select(Dish).where(Dish.restaurant_id == r.id).order_by(Dish.id))
     ).all()
     out, hidden = [], 0
     for d in dishes:
-        v = violations_for(d, ctx.restrictions)
+        v = violations_for(d, restr)
         if v and not include_unsafe:
             hidden += 1
             continue

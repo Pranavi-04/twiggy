@@ -38,6 +38,12 @@ class Settings(BaseSettings):
     # Admin endpoints (toggle a restaurant open/closed for tests). Disabled when empty.
     admin_token: str = ""
 
+    # Public URL of this service, as clients reach it. The MCP server advertises
+    # {public_base_url}/mcp as its resource and accepts that host (plus localhost) in Host headers.
+    public_base_url: str = "http://localhost:8010"
+    # Extra Host header values to accept on /mcp, e.g. "twiggy.example.com" behind a proxy.
+    mcp_allowed_hosts: list[str] = []
+
     # Trust X-Forwarded-For for the client IP (set true behind Render/Fly/Railway proxies).
     trust_proxy_headers: bool = False
 
