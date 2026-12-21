@@ -17,6 +17,7 @@ from app.genie.llm import LiteLLMClient
 from app.genie.service import Genie, open_checkpointer
 from app.mcp_server import mcp, mcp_app
 from app.services.simulator import run_simulator
+from app.web import router as web_router
 
 
 @asynccontextmanager
@@ -38,7 +39,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await task
 
 
-app = FastAPI(title="Twiggy", version="0.6.0", lifespan=lifespan)
+app = FastAPI(title="Twiggy", version="0.7.0", lifespan=lifespan)
 install_error_handlers(app)
 app.include_router(api_router, prefix="/api")
 
@@ -50,7 +51,10 @@ async def healthz(session: Annotated[AsyncSession, Depends(get_session)]) -> dic
     return {"status": "ok", "restaurants": restaurants, "dishes": dishes}
 
 
-# Mounted last so /api and /healthz win. Serves POST /mcp and the OAuth protected-resource
-# metadata at /.well-known/oauth-protected-resource/mcp.
+app.include_router(web_router)  # "/" and "/assets/*" only
+
+
+# Mounted last so /api, /healthz and the web app win. Serves POST /mcp and the OAuth
+# protected-resource metadata at /.well-known/oauth-protected-resource/mcp.
 mcp_app.add_exception_handler(StarletteHTTPException, http_error)  # type: ignore[arg-type]
 app.mount("/", mcp_app)

@@ -1,0 +1,140 @@
+// Shapes of the backend's JSON, mirrored from backend/app/schemas*.py.
+
+export type Diet = "veg" | "egg" | "jain" | "nonveg";
+
+export const ALLERGENS = ["dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish"] as const;
+
+export const DIET_LABELS: Record<string, string> = {
+  veg: "Vegetarian",
+  egg: "Eggetarian",
+  jain: "Jain",
+  nonveg: "Non-veg",
+};
+
+export interface ApiErrorBody {
+  code: string;
+  message: string;
+  hint?: string;
+  details?: unknown;
+}
+
+export interface CityInfo {
+  name: string;
+  lat: number;
+  lng: number;
+  localities: string[];
+}
+
+export interface TokenOut {
+  token: string;
+  user_id: string;
+  expires_at: string | null;
+}
+
+export interface Profile {
+  user_id: string;
+  email: string | null;
+  is_eval: boolean;
+  name: string;
+  city: string;
+  locality: string;
+  address_line: string;
+  diet: string;
+  allergens: string[];
+  custom_allergens: string[];
+  budget: number | null;
+  budget_display: string | null;
+}
+
+export interface TokenInfo {
+  id: string;
+  kind: string;
+  label: string;
+  created_at: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  current: boolean;
+}
+
+export interface McpTokenCreated extends TokenInfo {
+  token: string;
+}
+
+export interface CartLine {
+  dish_id: string;
+  name: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+  line_total_display: string;
+}
+
+export interface Cart {
+  restaurant_id: string | null;
+  restaurant_name: string | null;
+  items: CartLine[];
+  item_count: number;
+  subtotal: number;
+  delivery_fee: number;
+  total: number;
+  total_display: string;
+  eta_min: number | null;
+  version: number;
+}
+
+export interface OrderEvent {
+  status: string;
+  at: string;
+}
+
+export interface Order {
+  order_id: string;
+  status: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  items: CartLine[];
+  total: number;
+  total_display: string;
+  placed_at: string;
+  eta_at: string;
+  eta_min: number;
+  minutes_remaining: number | null;
+  cancellable: boolean;
+  cancelled_reason: string | null;
+  events: OrderEvent[];
+}
+
+/** Genie's confirmation_required payload: built from the real preview, not by the model. */
+export interface Confirmation {
+  stage: "confirm" | "high_value";
+  restaurant_name: string | null;
+  items: CartLine[];
+  total: number;
+  total_display: string;
+  eta_min: number;
+  high_value: boolean;
+  over_budget: boolean;
+  budget: number | null;
+  expires_at: string | null;
+}
+
+export interface TraceItem {
+  kind: "call" | "result";
+  name: string;
+  arguments?: Record<string, unknown>;
+  blocked?: boolean;
+  injected?: string[];
+  ok?: boolean;
+  summary?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  trace: TraceItem[];
+  confirmation?: Confirmation;
+  order?: Order;
+  error?: ApiErrorBody;
+  streaming?: boolean;
+}

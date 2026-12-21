@@ -13,8 +13,9 @@ Postgres. The build plan is in the project's Claude Doc; this README grows with 
 | 4 | Guardrail hardening and trap test suite | Done |
 | 5 | MCP server at `/mcp` | Done |
 | 6 | Genie agent (LangGraph) | Done |
-| 7 | Web app | Next |
-| 8–10 | Evals, deploy, extras | Planned |
+| 7 | Web app | Done |
+| 8 | Evals | Next |
+| 9–10 | Deploy, extras | Planned |
 
 ## Run locally
 
@@ -22,9 +23,11 @@ Needs Docker. Host ports are 55432 (Postgres) and 8010 (API); change them in `.e
 
 ```sh
 cp .env.example .env
-docker compose up --build        # migrates, seeds the dataset, starts the API
+docker compose up --build        # builds the web app, migrates, seeds, starts the API
 curl localhost:8010/healthz      # {"status":"ok","restaurants":120,"dishes":3000}
 ```
+
+Then open <http://localhost:8010> for the web app. Genie needs `GEMINI_API_KEY` in `.env`.
 
 Backend development without the API container (Python 3.12 and [uv](https://docs.astral.sh/uv/)):
 
@@ -36,6 +39,40 @@ uv run alembic upgrade head
 uv run python -m app.seed.load_dataset   # prints the injection scan; writes data/reports/seed_report.md
 uv run pytest                            # uses the twiggy_test database
 uv run ruff check . && uv run mypy app
+```
+
+## Web app
+
+One page, served by the API itself from the same origin (no CORS, one public URL): `/` and
+`/assets/*` are the app; `/api`, `/mcp` and `/healthz` are untouched.
+
+![Genie in the web app](docs/genie-web.png)
+
+- Sign up or log in. Your city, diet, allergies and budget show as chips in the header: Genie
+  and every MCP client always apply them. Edit them, and create or revoke MCP tokens (with a
+  ready-to-paste Cursor `mcp.json`), in the Profile drawer.
+- Chat with Genie on the left. Replies stream in; under each one, the tool trace lists every
+  tool call with its arguments, marks constraints Genie added for the model ("added by Genie"),
+  and calls it blocked.
+- The cart on the right updates live. When Genie previews an order, a confirmation card shows
+  the real items, total and ETA: **Confirm** sends "yes", **Change** puts you back in the chat
+  ("make it two"). Totals above ₹2,000 need a second Confirm that names the amount.
+- Placed orders show a progress bar that follows the simulator, with Cancel while allowed.
+
+Development with hot reload (Node 24): the Vite dev server proxies `/api` to the API.
+
+```sh
+cd web
+npm install
+npm run dev          # http://localhost:5173, API at http://localhost:8010 (TWIGGY_API to change)
+npm run build        # type-check and bundle to web/dist, which the API serves at /
+```
+
+Browser test (real Genie, so it needs the key; not run in CI):
+
+```sh
+npx playwright install chromium
+npm run e2e          # TWIGGY_URL=http://localhost:8010 by default
 ```
 
 ## Getting a token

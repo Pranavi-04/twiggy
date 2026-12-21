@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://twiggy:twiggy@localhost:55432/twiggy"
     test_database_url: str = "postgresql+asyncpg://twiggy:twiggy@localhost:55432/twiggy_test"
     dataset_dir: Path = BACKEND_DIR / "data" / "twiggy_genie_v1"
+    # The built web app (web/dist). The Docker image copies it to /app/web_dist.
+    web_dist_dir: Path = BACKEND_DIR.parent / "web" / "dist"
     reports_dir: Path = BACKEND_DIR / "data" / "reports"
 
     # Token lifetimes in days. MCP tokens are long-lived but revocable from the profile.

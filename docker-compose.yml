@@ -17,7 +17,14 @@ services:
       retries: 30
 
   api:
-    build: ./backend
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    # LLM keys (GEMINI_API_KEY) and other settings from the repo-root .env, if present.
+    # `environment` below still wins, so the container talks to the db service.
+    env_file:
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql+asyncpg://twiggy:twiggy@db:5432/twiggy
     ports:
