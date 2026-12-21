@@ -145,8 +145,9 @@ async def add_item(session: AsyncSession, ctx: UserContext, body: CartAddIn) -> 
         raise AppError(
             "QUANTITY_LIMIT",
             f"At most {MAX_QTY} of one dish per order.",
-            details={"in_cart": current_qty},
+            details={"dish_id": dish.id, "in_cart": current_qty, "max": MAX_QTY},
             status=422,
+            hint=f"Use mode=set with a quantity up to {MAX_QTY}.",
         )
 
     r = await session.get(Restaurant, dish.restaurant_id)
@@ -159,10 +160,16 @@ async def add_item(session: AsyncSession, ctx: UserContext, body: CartAddIn) -> 
             hint="Search again; closed restaurants are hidden by default.",
         )
     if not dish.is_available:
-        raise AppError("DISH_UNAVAILABLE", f"{dish.name} is not available right now.", status=409)
+        raise AppError(
+            "DISH_UNAVAILABLE",
+            f"{dish.name} is not available right now.",
+            status=409,
+            hint="Pick another dish from get_menu.",
+            details={"dish_id": dish.id},
+        )
 
     known, custom = parse_allergens(body.exclude_allergens)
-    restr: Restrictions = ctx.restrictions.tightened(allergens=known, custom=custom)
+    restr: Restrictions = ctx.restrictions.tightened(diet=body.diet, allergens=known, custom=custom)
     violations = violations_for(dish, restr)
     if violations and new_qty > current_qty:
         allergen = [v for v in violations if v.code == "ALLERGEN_CONFLICT"]

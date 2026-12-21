@@ -33,4 +33,7 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy app
-      - run: uv run pytest --cov=app --cov-report=term-missing
+      - name: Guardrail suite (release blocker)
+        run: uv run pytest -m guardrail --cov=app --cov-report=
+      - name: All other tests
+        run: uv run pytest -m "not guardrail" --cov=app --cov-append --cov-report=term-missing

@@ -252,14 +252,30 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
     r = await session.get(Restaurant, pv.restaurant_id)
     assert r is not None
     if not restaurant_is_open(r):
-        raise AppError("RESTAURANT_CLOSED", f"{r.name} has closed.", status=409)
+        raise AppError(
+            "RESTAURANT_CLOSED",
+            f"{r.name} has closed since the preview.",
+            status=409,
+            hint="Tell the user; empty the cart and choose an open restaurant.",
+        )
     lines = await carts.cart_lines(session, cart)
     previewed = {it["dish_id"]: it for it in pv.items}
     if {d.id for _, d in lines} != set(previewed):
-        raise AppError("CART_CHANGED", "The cart changed after this preview.", status=409)
+        raise AppError(
+            "CART_CHANGED",
+            "The cart changed after this preview.",
+            status=409,
+            hint="Call preview_order again and confirm the new cart with the user.",
+        )
     for _, dish in lines:
         if not dish.is_available:
-            raise AppError("DISH_UNAVAILABLE", f"{dish.name} is no longer available.", status=409)
+            raise AppError(
+                "DISH_UNAVAILABLE",
+                f"{dish.name} is no longer available.",
+                status=409,
+                hint="Remove it with add_to_cart mode=set quantity=0, then preview again.",
+                details={"dish_id": dish.id},
+            )
         if dish.price_paise != previewed[dish.id]["unit_price_paise"]:
             raise AppError(
                 "PRICE_CHANGED",
@@ -267,8 +283,14 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
                 status=409,
                 hint="Call preview_order again.",
             )
-        if v := violations_for(dish, ctx.restrictions):
-            raise AppError(v[0].code, " ".join(x.message for x in v), status=409)
+        if v := violations_for(dish, ctx.restrictions):  # the profile may have changed
+            raise AppError(
+                v[0].code,
+                " ".join(x.message for x in v) + " The order was not placed.",
+                status=409,
+                hint="Remove it with add_to_cart mode=set quantity=0, then preview again.",
+                details={"dish_id": dish.id},
+            )
 
     pv.consumed_at = now
     prep = max(d.prep_minutes for _, d in lines)
@@ -345,7 +367,12 @@ async def order_out(session: AsyncSession, o: Order, r: Restaurant | None = None
 
 def _not_found(order_id: str | None) -> AppError:
     what = f"No order {order_id}." if order_id else "You have no orders yet."
-    return AppError("ORDER_NOT_FOUND", what, status=404)
+    return AppError(
+        "ORDER_NOT_FOUND",
+        what,
+        status=404,
+        hint="Use an order id returned by place_order, or omit it to track the latest order.",
+    )
 
 
 async def _own_order(

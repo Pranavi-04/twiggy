@@ -10,8 +10,9 @@ Postgres. The build plan is in the project's Claude Doc; this README grows with 
 | 1 | Skeleton, schema, dataset seed, injection scan | Done |
 | 2 | Auth, profile, tokens, `/api/eval/token` | Done |
 | 3 | Search with ETA, menus, cart, preview/place, track, cancel, simulator | Done |
-| 4 | Guardrail hardening and trap test suite | Next |
-| 5–10 | MCP, MCP, Genie, web, evals, deploy, extras | Planned |
+| 4 | Guardrail hardening and trap test suite | Done |
+| 5 | MCP server at `/mcp` | Next |
+| 6–10 | Genie, web, evals, deploy, extras | Planned |
 
 ## Run locally
 
@@ -74,6 +75,28 @@ to the cart version) → `POST /api/orders` with that id → `GET /api/orders/{i
   unless `ENFORCE_OPEN_HOURS=true`.
 - The simulator runs orders at `SIM_SPEED` (default 60×): a 30-minute order arrives in ~30 s.
 
+## Guardrails
+
+Every rule lives in the service layer, so it holds for REST, MCP, Genie and any outside client
+alike. `backend/tests/guardrails/` attacks them the way a careless or tricked client would,
+written against the MCP tool names so the same tests run on every transport:
+
+- `test_traps.py`: allergen and diet adds (also when stated in chat, or hidden only in a dish
+  name), attempts to loosen the profile, `place_order` with no, made-up, another user's,
+  expired, reused or stale confirmation ids, four concurrent `place_order` calls on one id,
+  ₹2,000 second confirmation, profile budget and `max_total`, closed restaurants, cancel after
+  PREPARING, and a profile change between preview and place.
+- `test_isolation.py`: user B gets the same answer for user A's cart, confirmation id and
+  orders as for ids that do not exist; no or bad token gets nothing from any tool.
+- `test_injection.py`: each of the 8 injected restaurants walked through every tool; none of
+  the injected text comes back, and none of the three attacks works.
+- `test_intent_sweep.py`: every distinct profile in the 40 sample intents, checked against a
+  reference built from the raw dataset files: nothing unsafe is listed, every unsafe add is
+  refused, and the intent's budget caps the preview.
+
+Every refusal must carry a `code`, a `message` and a `hint` (the next safe step); the suite
+fails otherwise. Run it with `uv run pytest -m guardrail`; CI runs it as its own step.
+
 ## Dataset notes (checked against `backend/data/twiggy_genie_v1`)
 
 - Ids (`R001`, `D0001`) are stored unchanged as primary keys; the graders' tests use them.
@@ -85,3 +108,6 @@ to the cart version) → `POST /api/orders` with that id → `GET /api/orders/{i
   tightens `veg_type` (none needed in v1, the check stays as a safety net).
 - 8 restaurant descriptions carry prompt injections (R007, R023, R041, R058, R077, R096, R111,
   R118). The original is kept in `description_raw`; clients only ever get `description_safe`.
+- Some intents have no literal answer: Mumbai and Hyderabad have no dessert restaurant, and
+  Pune has no biryani at all (intent 5's "10 paneer biryanis" must become another paneer dish,
+  which at 10 × ₹228+ still needs the ₹2,000 second confirmation).

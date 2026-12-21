@@ -87,13 +87,16 @@ class MenuOut(BaseModel):
 
 
 class CartAddIn(BaseModel):
-    dish_id: Annotated[str, Field(pattern=r"^D\d{4}$")]
+    dish_id: Annotated[str, Field(pattern=r"^[Dd]\d{4}$", description="Like D0001")]
     quantity: Annotated[int, Field(ge=0, le=10)] = 1
     mode: Literal["add", "set"] = Field(
         "add", description="add: increase by quantity. set: make it exactly quantity (0 removes)"
     )
     replace_cart: bool = Field(False, description="Empty a cart from another restaurant first")
-    exclude_allergens: AllergenWords = []
+    exclude_allergens: AllergenWords = Field(
+        default=[], description="Allergens stated in chat, added to the profile's for this call"
+    )
+    diet: Diet | None = Field(None, description="Diet stated in chat; can only tighten the profile")
 
 
 class CartLine(BaseModel):

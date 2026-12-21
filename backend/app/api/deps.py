@@ -33,6 +33,8 @@ async def current_principal(
             "TOKEN_INVALID",
             "This token is unknown, expired or revoked.",
             status=401,
+            hint="Ask the user for a new token: sign in again, mint an MCP token on the "
+            "profile page, or POST /api/eval/token.",
             headers=_CHALLENGE,
         )
     return principal

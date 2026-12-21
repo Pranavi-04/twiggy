@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clock import clock
 from app.config import get_settings
-from app.domain.allergens import parse_allergens
+from app.domain.allergens import infer_allergens, parse_allergens
+from app.domain.diet import effective_veg_type
 from app.domain.eta import distance_km, eta_minutes
 from app.domain.hours import is_within_hours
 from app.domain.safety import Restrictions, Violation, check_dish
@@ -254,12 +255,15 @@ def dish_out(d: Dish, r: Restaurant, ctx: UserContext, violations: list[Violatio
 
 
 def violations_for(d: Dish, restrictions: Restrictions) -> list[Violation]:
+    """The seed already folds name-derived allergens and veg_type into the row; deriving them
+    again here means a row edited after seeding still cannot slip an allergen through."""
+    veg_type = effective_veg_type(d.veg_type, d.name)
     return check_dish(
         restrictions,
         name=d.name,
-        veg_type=d.veg_type,
-        jain_friendly=d.jain_friendly,
-        allergens=d.allergens,
+        veg_type=veg_type,
+        jain_friendly=d.jain_friendly and veg_type == "veg",
+        allergens=set(d.allergens) | infer_allergens(d.name),
     )
 
 
