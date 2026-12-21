@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_session
 from app.errors import AppError
 from app.services.accounts import Principal, authenticate
+from app.services.context import UserContext, load_context
 
 _bearer = HTTPBearer(auto_error=False, description="Twiggy token (twg_...)")
 _CHALLENGE = {"WWW-Authenticate": "Bearer"}
@@ -38,3 +39,10 @@ async def current_principal(
 
 
 CurrentUser = Annotated[Principal, Depends(current_principal)]
+
+
+async def current_context(principal: CurrentUser, session: Session) -> UserContext:
+    return await load_context(session, principal.user_id)
+
+
+Ctx = Annotated[UserContext, Depends(current_context)]

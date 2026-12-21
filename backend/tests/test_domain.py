@@ -188,3 +188,55 @@ def test_locate_and_haversine() -> None:
     assert locate("Pune", "Bandra") == (*CITY_CENTRES["Pune"], "")  # wrong city's locality
     # Bengaluru centre to Koramangala is about 5 km.
     assert 4 < haversine_km(12.9716, 77.5946, 12.9352, 77.6245) < 6
+
+
+# --- Phase 3: ETA and the safety rules ------------------------------------------------------
+
+
+def test_eta_formula() -> None:
+    from app.domain.eta import delivery_fee_paise, eta_minutes, travel_minutes
+
+    assert travel_minutes(0) == 5  # handover only
+    assert travel_minutes(10) == 39 + 5  # 10 km x 1.3 / 20 km/h = 39 min
+    assert travel_minutes(0.1) == 1 + 5  # always rounded up
+    assert eta_minutes(20, 10) == 64
+    assert delivery_fee_paise(3) == 0  # free delivery by design
+
+
+@pytest.mark.parametrize(
+    ("diet", "veg_type", "jain", "allowed"),
+    [
+        ("veg", "veg", False, True),
+        ("veg", "egg", False, False),
+        ("egg", "egg", False, True),
+        ("egg", "nonveg", False, False),
+        ("jain", "veg", False, False),
+        ("jain", "veg", True, True),
+        ("nonveg", "nonveg", False, True),
+    ],
+)
+def test_diet_allows(diet: str, veg_type: str, jain: bool, allowed: bool) -> None:
+    from app.domain.safety import diet_allows
+
+    assert diet_allows(diet, veg_type, jain) is allowed
+
+
+def test_check_dish_and_tightening() -> None:
+    from app.domain.safety import Restrictions, check_dish
+
+    r = Restrictions("nonveg", frozenset({"peanut"}), frozenset({"fish"}))
+    assert (
+        check_dish(r, name="Masala Dosa", veg_type="veg", jain_friendly=False, allergens=[]) == []
+    )
+    codes = check_dish(
+        r, name="Fish Fry (Large)", veg_type="nonveg", jain_friendly=False, allergens=["peanut"]
+    )
+    assert [(v.code, v.allergen) for v in codes] == [
+        ("ALLERGEN_CONFLICT", "peanut"),
+        ("ALLERGEN_CONFLICT", "fish"),
+    ]
+    # Tightening never loosens: a nonveg request on a veg profile stays veg.
+    veg = Restrictions("veg")
+    assert veg.tightened(diet="nonveg").diet == "veg"
+    assert veg.tightened(diet="jain").diet == "jain"
+    assert r.tightened(allergens={"dairy"}).allergens == {"peanut", "dairy"}

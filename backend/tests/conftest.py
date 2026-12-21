@@ -7,10 +7,12 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.clock import clock
 from app.config import BACKEND_DIR, get_settings
 from app.db import get_session, make_engine
 from app.main import app
 from app.ratelimit import ALL_LIMITERS
+from app.seed.load_dataset import load
 
 
 @pytest.fixture(scope="session")
@@ -53,3 +55,17 @@ async def client(engine: AsyncEngine) -> AsyncIterator[AsyncClient]:
 def _reset_rate_limits() -> None:
     for limiter in ALL_LIMITERS:
         limiter.reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_clock() -> Iterator[None]:
+    clock.reset()
+    yield
+    clock.reset()
+
+
+@pytest.fixture(scope="session")
+async def seeded(engine: AsyncEngine) -> AsyncEngine:
+    """The dataset loaded into the test database (once per session)."""
+    await load(get_settings().dataset_dir, engine)
+    return engine

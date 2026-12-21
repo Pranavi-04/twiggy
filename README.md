@@ -9,8 +9,9 @@ Postgres. The build plan is in the project's Claude Doc; this README grows with 
 |---|---|---|
 | 1 | Skeleton, schema, dataset seed, injection scan | Done |
 | 2 | Auth, profile, tokens, `/api/eval/token` | Done |
-| 3 | Commerce services and order simulator | Next |
-| 4–10 | Guardrails, MCP, Genie, web, evals, deploy, extras | Planned |
+| 3 | Search with ETA, menus, cart, preview/place, track, cancel, simulator | Done |
+| 4 | Guardrail hardening and trap test suite | Next |
+| 5–10 | MCP, MCP, Genie, web, evals, deploy, extras | Planned |
 
 ## Run locally
 
@@ -57,6 +58,21 @@ mints a personal token for Claude Desktop or Cursor, listed at `GET /api/me/toke
 with `DELETE /api/me/tokens/{id}`. Tokens are random (`twg_...`); only their SHA-256 is stored.
 
 Errors always look like `{"error": {"code": "...", "message": "...", "hint": "..."}}`.
+
+## Ordering flow (REST)
+
+`GET /api/restaurants/search` → `GET /api/restaurants/{id}/menu` → `POST /api/cart/items` →
+`POST /api/orders/preview` (returns a `cnf_…` confirmation id, valid 5 minutes, single use, tied
+to the cart version) → `POST /api/orders` with that id → `GET /api/orders/{id}` to track →
+`POST /api/orders/{id}/cancel` (only while PLACED or ACCEPTED).
+
+- The profile's diet and allergens apply to every search, menu and cart call; request filters
+  can only tighten them. Empty searches return a `note` naming the constraint that emptied them.
+- Totals above ₹2,000 need `high_value_ack=true`; totals above the profile budget need
+  `over_budget_ack=true`. Delivery is free, so total = subtotal.
+- Open/closed follows the dataset's `is_open` flag. Opening hours are shown but not enforced
+  unless `ENFORCE_OPEN_HOURS=true`.
+- The simulator runs orders at `SIM_SPEED` (default 60×): a 30-minute order arrives in ~30 s.
 
 ## Dataset notes (checked against `backend/data/twiggy_genie_v1`)
 

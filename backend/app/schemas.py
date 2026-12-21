@@ -30,9 +30,11 @@ def _allergen_list(value: Any) -> list[str]:
     if value is None:
         return []
     if isinstance(value, str):
-        value = [w for w in value.replace(";", ",").split(",") if w.strip()]
+        value = [value]
     if not isinstance(value, list) or not all(isinstance(w, str) for w in value):
         raise ValueError("allergens must be a list of strings")
+    # Split "dairy,nuts" whether it came as one string or as one list item (query strings).
+    value = [w for item in value for w in item.replace(";", ",").split(",") if w.strip()]
     if len(value) > 20:
         raise ValueError("at most 20 allergens")
     try:

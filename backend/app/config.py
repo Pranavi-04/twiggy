@@ -24,6 +24,20 @@ class Settings(BaseSettings):
     eval_rate_limit_per_minute: int = 60
     login_rate_limit_per_minute: int = 10
     signup_rate_limit_per_minute: int = 20
+    # Orders
+    preview_ttl_seconds: int = 300  # a confirmation id lives 5 minutes
+    # Opening hours are informational unless enforced; the dataset's is_open flag always is.
+    # Enforcing hours would close 108 of 120 restaurants whenever tests run after 23:00 IST.
+    enforce_open_hours: bool = False
+
+    # Order simulator. SIM_SPEED=60 turns a 40-minute order into 40 seconds.
+    simulator_enabled: bool = True
+    sim_speed: float = 60.0
+    simulator_interval_seconds: float = 2.0
+
+    # Admin endpoints (toggle a restaurant open/closed for tests). Disabled when empty.
+    admin_token: str = ""
+
     # Trust X-Forwarded-For for the client IP (set true behind Render/Fly/Railway proxies).
     trust_proxy_headers: bool = False
 

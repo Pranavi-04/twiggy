@@ -1,3 +1,7 @@
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI
@@ -5,10 +9,26 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import api_router
-from app.db import get_session
+from app.config import get_settings
+from app.db import SessionLocal, get_session
 from app.errors import install_error_handlers
+from app.services.simulator import run_simulator
 
-app = FastAPI(title="Twiggy", version="0.2.0")
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    stop = asyncio.Event()
+    task = None
+    if get_settings().simulator_enabled:
+        task = asyncio.create_task(run_simulator(SessionLocal, stop))
+    yield
+    stop.set()
+    if task:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="Twiggy", version="0.3.0", lifespan=lifespan)
 install_error_handlers(app)
 app.include_router(api_router, prefix="/api")
 
