@@ -2,7 +2,9 @@
 
 Events: token {text}, tool_call {name, arguments, blocked}, tool_result {name, ok, summary},
 cart_updated {cart}, confirmation_required {stage, items, total, eta_min, high_value, ...},
-order_placed {order}, error {code, message}, done {thread_id, outcome, awaiting_reply}.
+order_placed {order}, error {code, message},
+done {thread_id, outcome, awaiting_reply,
+      usage {prompt_tokens, completion_tokens, cost_usd, model}}.
 Replying to a confirmation ("yes") is just the next message on the same thread_id.
 """
 
@@ -85,6 +87,7 @@ async def chat(
                     tool_calls += 1
                 if event == "done":
                     outcome = str(data.get("outcome"))
+                    data = {**data, "usage": {**usage, "model": model}}
                 yield ServerSentEvent(data=json.dumps(data, ensure_ascii=False), event=event)
         except LLMUnavailable as exc:
             log.warning("Genie LLM unavailable: %s", exc)

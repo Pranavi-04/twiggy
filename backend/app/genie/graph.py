@@ -84,16 +84,60 @@ _YES = frozenset(
         "ok place it",
     }
 )
+# A reply that opens with one of these and continues only with consent words is still a plain
+# yes ("Yes, I confirm that amount", "yes please place the order"). Any other word ("yes but
+# make it two", "yes, and add a coke") makes it a new request.
+_YES_LEAD = frozenset({"yes", "yeah", "yep", "yup", "haan", "han", "ok", "okay", "sure", "confirm"})
+_CONSENT_WORDS = frozenset(
+    {
+        "i",
+        "we",
+        "confirm",
+        "confirmed",
+        "that",
+        "this",
+        "the",
+        "amount",
+        "total",
+        "price",
+        "order",
+        "place",
+        "it",
+        "please",
+        "go",
+        "ahead",
+        "proceed",
+        "yes",
+        "ok",
+        "okay",
+        "sure",
+        "do",
+        "fine",
+        "is",
+        "am",
+        "thanks",
+        "thank",
+        "you",
+        "with",
+        "now",
+        "haan",
+        "ji",
+    }
+)
 _NO = frozenset(
     {"no", "n", "nope", "nah", "cancel", "don't", "dont", "stop", "not now", "nahi", "no thanks"}
 )
 
 
 def classify_reply(text: str) -> Literal["yes", "no", "other"]:
-    """Strict: only a short affirmative with nothing else counts as yes."""
+    """Strict: only a short affirmative, or a yes followed by nothing but consent words, counts
+    as yes. Anything that adds or changes something is a new request."""
     t = re.sub(r"[^\w\s']", " ", text.lower())
     t = re.sub(r"\s+", " ", t).strip()
     if t in _YES:
+        return "yes"
+    words = t.split()
+    if words and words[0] in _YES_LEAD and all(w in _CONSENT_WORDS for w in words[1:]):
         return "yes"
     if t in _NO:
         return "no"

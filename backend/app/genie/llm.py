@@ -6,6 +6,8 @@ Messages and tools use the OpenAI chat format, which LiteLLM speaks for every pr
 import asyncio
 import json
 import logging
+import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -14,6 +16,8 @@ from app.config import Settings, get_settings
 
 log = logging.getLogger(__name__)
 _sleep = asyncio.sleep  # patched in tests
+_now = time.monotonic  # patched in tests
+MAX_COOLDOWN_S = 3600.0
 
 Message = dict[str, Any]
 OnToken = Callable[[str], None]
@@ -85,6 +89,9 @@ class LiteLLMClient:
         self.settings = settings or get_settings()
         self.model = model or self.settings.genie_model
         self.models = [self.model, *self.settings.genie_fallback_models]
+        # A model whose quota is gone for a long while (e.g. a free tier's daily cap) is
+        # skipped until this time instead of being retried with backoff on every call.
+        self.cooling_until: dict[str, float] = {}
 
     def _api_key(self, model: str) -> str | None:
         if model.startswith("gemini/") and self.settings.gemini_api_key:
@@ -95,7 +102,9 @@ class LiteLLMClient:
         self, messages: list[Message], tools: list[dict[str, Any]] | None, on_token: OnToken
     ) -> LLMReply:
         last_error = "no model configured"
-        for model in self.models:
+        now = _now()
+        ready = [m for m in self.models if self.cooling_until.get(m, 0.0) <= now]
+        for model in ready or self.models:  # all cooling down: try them anyway
             for attempt in range(self.settings.genie_llm_retries + 1):
                 emitted = False
 
@@ -105,7 +114,12 @@ class LiteLLMClient:
                     on_token(text)
 
                 try:
-                    return await self._complete_once(model, messages, tools, tracked)
+                    # LiteLLM's own timeout does not bound a streaming call that never answers
+                    # (seen in the evals: 135 s with no response), so enforce it here too.
+                    return await asyncio.wait_for(
+                        self._complete_once(model, messages, tools, tracked),
+                        self.settings.genie_llm_timeout_seconds,
+                    )
                 except Exception as exc:  # provider boundary
                     last_error = f"{model}: {type(exc).__name__}: {str(exc)[:200]}"
                     log.warning("Genie LLM call failed (attempt %d) %s", attempt + 1, last_error)
@@ -113,6 +127,13 @@ class LiteLLMClient:
                         raise LLMUnavailable(last_error) from exc
                     if not _retryable(exc):
                         break  # e.g. bad key or unknown model: try the next model
+                    if (wait := _long_retry_delay(exc)) is not None:
+                        # Quota exhausted for minutes or hours: retrying now only adds latency.
+                        self.cooling_until[model] = _now() + min(wait, MAX_COOLDOWN_S)
+                        log.warning(
+                            "Genie LLM %s out of quota; skipping it for %.0f s", model, wait
+                        )
+                        break
                     await _sleep(0.5 * 3**attempt)
         raise LLMUnavailable(last_error)
 
@@ -175,6 +196,18 @@ class LiteLLMClient:
             cost_usd=cost,
             model=model,
         )
+
+
+_RETRY_DELAY = re.compile(r"retryDelay\W+(\d+(?:\.\d+)?)s")
+
+
+def _long_retry_delay(exc: Exception) -> float | None:
+    """Seconds the provider says to wait, when that is longer than a backoff could cover (a
+    429 from a daily quota carries e.g. "retryDelay": "10188s"; a per-minute one a few s)."""
+    m = _RETRY_DELAY.search(str(exc))
+    if m and float(m.group(1)) > 60:
+        return float(m.group(1))
+    return None
 
 
 def _retryable(exc: Exception) -> bool:

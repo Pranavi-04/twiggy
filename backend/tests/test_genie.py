@@ -429,6 +429,8 @@ async def test_sse_stream_and_agent_runs(
     for kind in ("cart_updated", "confirmation_required", "token"):
         assert kind in kinds
     assert kinds[-1] == "done" and "_usage" not in kinds
+    usage = done(first_turn)["usage"]  # the evals read cost from here
+    assert usage["prompt_tokens"] > 0 and usage["model"] == "scripted"
     thread = done(first_turn)["thread_id"]
 
     second = await sse(client, u, "yes", thread=thread)

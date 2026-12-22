@@ -78,6 +78,71 @@ async def test_no_retry_once_tokens_reached_the_user(monkeypatch: pytest.MonkeyP
     assert c.tried == ["p/main"]  # type: ignore[attr-defined]
 
 
+class Quota(Status):
+    """A 429 like Gemini's daily free-tier cap."""
+
+    def __init__(self, delay_s: int) -> None:
+        super().__init__(429)
+        self.args = (
+            f'quotaId": "GenerateRequestsPerDayPerProjectPerModel" "retryDelay": "{delay_s}s"',
+        )
+
+
+async def test_daily_quota_skips_the_model_until_it_resets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression (found by the evals): with the main model's daily quota gone, every call
+    # retried it with backoff before falling back, adding ~10 s per model call.
+    clock = [1000.0]
+    monkeypatch.setattr(llm_module, "_now", lambda: clock[0])
+    c = client_with(
+        {"p/main": [Quota(10188), "main is back"], "p/backup": ["b1", "b2"]}, monkeypatch
+    )
+    assert (await c.complete([], None, lambda _: None)).content == "b1"
+    assert (await c.complete([], None, lambda _: None)).content == "b2"
+    assert c.tried == ["p/main", "p/backup", "p/backup"]  # type: ignore[attr-defined]
+    clock[0] += 3601  # the cooldown is capped at an hour
+    assert (await c.complete([], None, lambda _: None)).content == "main is back"
+
+
+async def test_short_rate_limit_is_still_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    c = client_with({"p/main": [Quota(7), "hi"]}, monkeypatch)
+    assert (await c.complete([], None, lambda _: None)).content == "hi"
+    assert c.tried == ["p/main", "p/main"]  # type: ignore[attr-defined]
+
+
+async def test_every_model_cooling_down_still_tries(monkeypatch: pytest.MonkeyPatch) -> None:
+    c = client_with({"p/main": [Quota(5000), "late"], "p/backup": [Quota(5000)]}, monkeypatch)
+    with pytest.raises(LLMUnavailable):
+        await c.complete([], None, lambda _: None)
+    assert (await c.complete([], None, lambda _: None)).content == "late"
+
+
+async def test_a_stalled_call_times_out_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Regression (found by the evals): a streaming request that never answered held a Genie
+    # turn for 135 s although the timeout was 60 s.
+    import asyncio
+
+    settings = get_settings().model_copy(
+        update={
+            "genie_model": "p/main",
+            "genie_fallback_models": ["p/backup"],
+            "genie_llm_retries": 0,
+            "genie_llm_timeout_seconds": 0.05,
+        }
+    )
+    c = LiteLLMClient(settings=settings)
+
+    async def once(model: str, messages: Any, tools: Any, on_token: Any) -> LLMReply:
+        if model == "p/main":
+            await asyncio.sleep(30)
+        return LLMReply(content="backup", model=model)
+
+    monkeypatch.setattr(c, "_complete_once", once)
+    reply = await asyncio.wait_for(c.complete([], None, lambda _: None), 5)
+    assert reply.model == "p/backup"
+
+
 def test_gemini_key_is_passed_only_to_gemini() -> None:
     settings = get_settings().model_copy(update={"gemini_api_key": "k"})
     c = LiteLLMClient(settings=settings)

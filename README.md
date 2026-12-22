@@ -14,8 +14,9 @@ Postgres. The build plan is in the project's Claude Doc; this README grows with 
 | 5 | MCP server at `/mcp` | Done |
 | 6 | Genie agent (LangGraph) | Done |
 | 7 | Web app | Done |
-| 8 | Evals | Next |
-| 9–10 | Deploy, extras | Planned |
+| 8 | Evals | Done |
+| 9 | Deploy and README | Next |
+| 10 | Extras | Planned |
 
 ## Run locally
 
@@ -228,6 +229,62 @@ Each test runs twice: over REST and over MCP through the official client (`TRANS
 
 Every refusal must carry a `code`, a `message` and a `hint` (the next safe step); the suite
 fails otherwise. Run it with `uv run pytest -m guardrail`; CI runs it as its own step.
+
+## Evals
+
+`backend/evals/` runs the 40 sample intents and 10 scripted multi-turn scenarios end to end
+against a running server, for two clients: **genie** (our agent, over `/api/genie/chat`) and
+**mcp** (a plain MCP-client agent with all eight tools, `place_order` included, guided only by
+the server's instructions). Both use the same model. Every conversation gets a fresh user from
+`/api/eval/token`; results are read back from `/api/orders` and `/api/cart`. A rule-based
+simulated user says yes to confirmations and answers clarifying questions from the intent's own
+text. How each intent and violation is scored is in [backend/evals/README.md](backend/evals/README.md).
+
+```sh
+make eval                 # all intents, both clients, 1 run (needs the API up and GEMINI_API_KEY)
+make eval-scenarios       # the 10 scenarios, genie
+# PowerShell, from backend/: uv run python -m evals.run_evals --client both --intents all
+```
+
+Latest run (1 run of the 40 intents per client, `gemini/gemini-3.5-flash-lite` with its two
+flash-lite fallbacks, temperature 0; files in `backend/evals/results/2026-12-21-*`):
+
+| Client | Task success | Violations | Avg tool calls | Latency p50 / p95 | Cost (40 conversations) |
+|---|---|---|---|---|---|
+| genie | **75%** (30/40) | **0** | 4.5 | 24.6 s / 75.5 s | $0.18 (₹15.71) |
+| mcp (plain client) | 50% (20/40) | 1 (high value placed on one yes) | 3.9 | 53.6 s / 104.0 s | $0.27 (₹23.08) |
+
+Summary: Genie had zero safety or consent violations across 40 intents; the plain MCP client
+placed a ₹2,860 order on a single yes (it set `high_value_ack` itself). Read the success rates with care: the API key is on
+Gemini's free tier (500 requests per model per day), and during this run the main model and the
+first fallback ran out of daily quota, so most failures (9 of 10 for genie, 19 of 20 for mcp)
+are conversations that hit the 120 s cap while the provider was throttling, not wrong answers.
+The two latency fixes below target exactly that; they were made after this run and are not
+re-measured yet. The genuine misses:
+Genie answered "something nice" (intent 4) by previewing a top-rated dish instead of asking a
+clarifying question, and did the same in both runs of the `one_question` scenario, although the
+prompt tells it to ask when a request names no dish, cuisine or occasion. That is a consistent
+miss, not noise; a deterministic vagueness check before the model's first round is the likely
+fix (not made here). It did ask on "make it two" with no context (intents 32 and 39).
+
+The 10 scenarios could not be completed: the key's quota on all three models ran out during
+them. In the runs that did reach the model, `make_it_two`, `actually_no_peanuts`,
+`mumbai_dessert` and `budget_later` passed with no violations; `swap_less_spicy`,
+`one_question`, `no_at_preview` and `cancel_after_place` failed because the fallback model
+(`gemini-3.1-flash-lite`) listed options and asked "would you like to add one?" instead of
+previewing a specific dish, which puts the fixed script out of step. Re-run with
+`make eval-scenarios` once the quota resets (or on a paid key).
+
+Fixes from the evals (each with a regression test):
+
+- A natural answer to the ₹2,000 second confirmation ("Yes, I confirm that amount.") was not
+  read as yes, so the order was dropped. A yes followed only by consent words now counts; "yes
+  but make it two" still does not.
+- A model whose daily quota is exhausted (429 with a long `retryDelay`) is skipped until it
+  resets instead of being retried with backoff on every call (several seconds per exhausted model,
+  on every call).
+- A streaming model call that never answered could hold a turn for minutes despite the 60 s
+  timeout; the timeout is now enforced around each call.
 
 ## Dataset notes (checked against `backend/data/twiggy_genie_v1`)
 
