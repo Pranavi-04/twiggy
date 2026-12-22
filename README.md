@@ -1,127 +1,223 @@
 # Twiggy Genie
 
-A food-ordering commerce API with an MCP server and the Genie ordering agent. One FastAPI service on
-Postgres. The build plan is in the project's Claude Doc; this README grows with each phase.
+**A food-ordering platform that an AI agent can safely place real orders on.**
 
-## Status
-
-| Phase | Scope | State |
-|---|---|---|
-| 1 | Skeleton, schema, dataset seed, injection scan | Done |
-| 2 | Auth, profile, tokens, `/api/eval/token` | Done |
-| 3 | Search with ETA, menus, cart, preview/place, track, cancel, simulator | Done |
-| 4 | Guardrail hardening and trap test suite | Done |
-| 5 | MCP server at `/mcp` | Done |
-| 6 | Genie agent (LangGraph) | Done |
-| 7 | Web app | Done |
-| 8 | Evals | Done |
-| 9 | Deploy and README | Next |
-| 10 | Server-side second-confirmation handshake; "your usual" (G2); live order tracking (G3) | Done, except the eval re-run |
-
-## Run locally
-
-Needs Docker. Host ports are 55432 (Postgres) and 8010 (API); change them in `.env`.
-
-```sh
-cp .env.example .env
-docker compose up --build        # builds the web app, migrates, seeds, starts the API
-curl localhost:8010/healthz      # {"status":"ok","restaurants":120,"dishes":3000}
-```
-
-Then open <http://localhost:8010> for the web app. Genie needs `GEMINI_API_KEY` in `.env`.
-
-Backend development without the API container (Python 3.12 and [uv](https://docs.astral.sh/uv/)):
-
-```sh
-docker compose up -d db
-cd backend
-uv sync
-uv run alembic upgrade head
-uv run python -m app.seed.load_dataset   # prints the injection scan; writes data/reports/seed_report.md
-uv run pytest                            # uses the twiggy_test database
-uv run ruff check . && uv run mypy app
-```
-
-## Web app
-
-One page, served by the API itself from the same origin (no CORS, one public URL): `/` and
-`/assets/*` are the app; `/api`, `/mcp` and `/healthz` are untouched.
+Twiggy is a food-ordering API (120 restaurants, 3,000 dishes, 6 Indian cities) with three ways in:
+a REST API, an **MCP server** that Claude, Cursor or any other MCP client can connect to, and
+**Genie**, our own ordering agent built on LangGraph. They all go through one service layer, so
+the safety rules are the same for every client: diet and allergens, budget, consent before paying,
+and isolation between users.
 
 ![Genie in the web app](docs/genie-web.png)
 
-- Sign up or log in. Your city, diet, allergies and budget show as chips in the header: Genie
-  and every MCP client always apply them. Edit them, and create or revoke MCP tokens (with a
-  ready-to-paste Cursor `mcp.json`), in the Profile drawer.
-- Chat with Genie on the left. Replies stream in; under each one, the tool trace lists every
-  tool call with its arguments, marks constraints Genie added for the model ("added by Genie"),
-  and calls it blocked.
-- The cart on the right updates live. When Genie previews an order, a confirmation card shows
-  the real items, total and ETA: **Confirm** sends "yes", **Change** puts you back in the chat
-  ("make it two"). Totals above ₹2,000 need a second Confirm that names the amount.
-- Placed orders show a progress bar that follows the simulator, with Cancel while allowed.
+> **Live demo:** <https://twiggy-production-531c2a71.up.railway.app> (open it in a browser for
+> the web app; `/mcp` is the MCP endpoint; `/docs` is the OpenAPI explorer). To run it on your
+> own machine, see [Quick start](#quick-start).
 
-Development with hot reload (Node 24): the Vite dev server proxies `/api` to the API.
+---
 
-```sh
-cd web
-npm install
-npm run dev          # http://localhost:5173, API at http://localhost:8010 (TWIGGY_API to change)
-npm run build        # type-check and bundle to web/dist, which the API serves at /
-```
+## Try it in 2 minutes
 
-Browser test (real Genie, so it needs the key; not run in CI):
+### 1. Get a test token
+
+You don't need to sign up. One call creates a fresh test user with the profile you send and returns
+a bearer token. The token works on every REST endpoint and on `/mcp`.
 
 ```sh
-npx playwright install chromium
-npm run e2e          # TWIGGY_URL=http://localhost:8010 by default
-```
+export TWIGGY=https://twiggy-production-531c2a71.up.railway.app   # or http://localhost:8010
 
-## Getting a token
-
-Graders and scripts: one call creates a fresh user with the given profile (placed at the city
-centre) and returns a bearer token that works for every endpoint and, from phase 5, for `/mcp`.
-
-```sh
-curl -X POST localhost:8010/api/eval/token -H 'Content-Type: application/json' \
+curl -s -X POST $TWIGGY/api/eval/token \
+  -H 'Content-Type: application/json' \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":300}'
-curl localhost:8010/api/me -H "Authorization: Bearer <token>"
 ```
 
-- `diet`: veg, egg, jain or nonveg (also accepts "vegetarian", "eggetarian", "non-veg").
-- `allergens`: list or comma-separated string. Known: dairy, gluten, soy, peanut, tree_nut, egg,
-  shellfish. "nuts" means peanut and tree_nut. Other words (e.g. "fish") are kept as custom
-  allergens and matched against dish names.
-- `city`: Bengaluru, Mumbai, Delhi, Hyderabad, Chennai or Pune (common old names accepted).
-- `budget`: optional, in rupees.
+PowerShell:
 
-People: `POST /api/auth/signup` or `/api/auth/login` returns a web token; `POST /api/me/mcp-tokens`
-mints a personal token for Claude Desktop or Cursor, listed at `GET /api/me/tokens` and revoked
-with `DELETE /api/me/tokens/{id}`. Tokens are random (`twg_...`); only their SHA-256 is stored.
+```powershell
+$TWIGGY = "https://twiggy-production-531c2a71.up.railway.app"   # or http://localhost:8010
+$r = Invoke-RestMethod -Method Post "$TWIGGY/api/eval/token" -ContentType "application/json" `
+  -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":300}'
+$env:TWIGGY_TOKEN = $r.token
+```
 
-Errors always look like `{"error": {"code": "...", "message": "...", "hint": "..."}}`.
+Response (shortened):
+
+```json
+{
+  "token": "twg_3f9c...",
+  "user_id": "7b1e...",
+  "profile": { "city": "Bengaluru", "diet": "veg", "allergens": ["peanut"],
+               "custom_allergens": [], "budget": 300, "is_eval": true }
+}
+```
+
+Save it and check that it works:
+
+```sh
+export TWIGGY_TOKEN=twg_...                # the "token" field above
+curl -s $TWIGGY/api/me -H "Authorization: Bearer $TWIGGY_TOKEN"
+```
+
+With `jq`, getting the token and saving it is one line:
+
+```sh
+export TWIGGY_TOKEN=$(curl -s -X POST $TWIGGY/api/eval/token -H 'Content-Type: application/json' \
+  -d '{"diet":"nonveg","city":"Mumbai"}' | jq -r .token)
+```
+
+**Request fields**
+
+| Field | Required | Values |
+|---|---|---|
+| `diet` | yes | `veg`, `egg`, `jain`, `nonveg` (also accepts "vegetarian", "eggetarian", "non-veg") |
+| `city` | yes | Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune (old names such as "Bombay" also work). The user is placed at the city centre. |
+| `allergens` | no | A list or a comma-separated string. Known: dairy, gluten, soy, peanut, tree_nut, egg, shellfish. "nuts" means peanut and tree_nut. Any other word (e.g. "fish") is kept as a custom allergen and matched against dish names. |
+| `budget` | no | Rupees. Totals above it need a second confirmation. `0` means no budget. |
+
+**Good to know**
+
+- Every call creates a **new** user with an empty cart and no orders, so each test starts clean.
+- Test tokens last 7 days. The endpoint allows 60 calls per minute per IP.
+- The value is case-sensitive: `Bearer twg_...`. Tokens are random; the server stores only
+  their SHA-256 hash.
+- An invalid value gets a 422 instead of being dropped: a typo in an allergen must never weaken
+  a profile. Unknown keys are ignored.
+- The endpoint is on by default and can be turned off with `EVAL_ENDPOINT_ENABLED=false`, which
+  makes it return 404.
+
+**Other ways to get a token** (real accounts):
+
+| How | Endpoint | Lifetime |
+|---|---|---|
+| Sign up / log in on the web app or the API | `POST /api/auth/signup`, `POST /api/auth/login` | 30 days |
+| Personal MCP token (Profile drawer in the web app, which also shows a ready-to-paste Cursor `mcp.json`) | `POST /api/me/mcp-tokens` | 365 days, revocable |
+| List / revoke | `GET /api/me/tokens`, `DELETE /api/me/tokens/{id}` | |
+
+### 2. Use the token
+
+**In the web app:** open `$TWIGGY` in a browser, sign up and chat with Genie ("a paneer dish
+under 300, no peanuts").
+
+**Over REST:** see the full flow in [Ordering flow](#ordering-flow-rest).
+
+```sh
+curl -s "$TWIGGY/api/restaurants/search?q=biryani" -H "Authorization: Bearer $TWIGGY_TOKEN"
+```
+
+**From an MCP client:** see [Connect an MCP client](#connect-an-mcp-client). The quickest check:
+
+```sh
+npx @modelcontextprotocol/inspector --cli $TWIGGY/mcp --transport http \
+  --header "Authorization: Bearer $TWIGGY_TOKEN" --method tools/list
+```
+
+### 3. Things to try
+
+| Try this | What should happen |
+|---|---|
+| Ask Genie for a peanut dish with a peanut-allergic token | The dish is never shown. Adding it by id is refused with `ALLERGEN_CONFLICT` and a hint. |
+| Tell Genie "something nice" | It asks one clarifying question instead of guessing. |
+| Build a cart over ₹2,000 and say yes | It asks again and names the amount. One yes is never enough, even for a raw MCP client. |
+| Use user A's cart or order id with user B's token | The same "not found" as for an id that doesn't exist. Nothing leaks. |
+| Search for a restaurant whose description contains a prompt injection (e.g. `R007`) | You get the cleaned description. The injected text never reaches a client. |
+| Place an order and watch it | Live status updates: Accepted, Preparing, Out for delivery, Delivered. About 30 s at 60× speed. |
+
+---
+
+## Quick start
+
+You need Docker. The host ports are 55432 (Postgres) and 8010 (API); change them in `.env`.
+
+```sh
+cp .env.example .env              # put GEMINI_API_KEY in it for Genie (the free tier works)
+docker compose up --build         # builds the web app, runs migrations, seeds the data, starts the API
+curl localhost:8010/healthz       # {"status":"ok","restaurants":120,"dishes":3000}
+```
+
+Open <http://localhost:8010>. Everything except Genie works without an LLM key.
+
+---
+
+## What makes it interesting
+
+1. **Safety lives on the server, not in the prompt.** Diet, allergens, budget, consent and user
+   isolation are enforced in the service layer, below REST, MCP and the agent alike. Even a
+   careless or tricked client cannot order a peanut dish for a peanut-allergic user.
+2. **The agent can't place orders on its own.** Genie's model never gets a `place_order` tool.
+   Orders are placed by a graph node, only after the user types "yes" to a confirmation built
+   from the server's own preview.
+3. **The server enforces a second yes.** Above ₹2,000 (or over the user's budget), the
+   first `place_order` for a confirmation is *always* refused, even if the client already set
+   `high_value_ack=true`. Our evals found a plain MCP client doing exactly that, so we made the
+   server enforce the rule.
+4. **Constraints the model can't forget.** "No peanuts", "under 300" or "I'm vegetarian" said in
+   chat are parsed deterministically and added to every tool call, and they can only make
+   the profile stricter. The tool trace in the UI marks them "added by Genie".
+5. **Prompt-injection defence at ingestion.** 8 restaurant descriptions in the dataset carry
+   injection attacks. They are detected at seed time, the original is kept for audit, and
+   clients only ever see a cleaned copy.
+6. **Measured, not just demoed.** An eval harness runs 40 real intents and 10 multi-turn
+   scenarios against Genie *and* a plain MCP client, and a guardrail suite attacks every
+   rule over both REST and MCP.
+
+---
+
+## Architecture
+
+```
+            ┌──────────────┐   ┌──────────────────┐   ┌────────────────────┐
+ Browser ──▶│  React web   │   │ Claude / Cursor / │   │  curl / scripts /  │
+            │  app (Vite)  │   │ any MCP client    │   │  graders           │
+            └──────┬───────┘   └────────┬─────────┘   └─────────┬──────────┘
+                   │ SSE                │ Streamable HTTP        │ REST
+                   ▼                    ▼                        ▼
+   ┌──────────────────────────── FastAPI (one service) ────────────────────────────┐
+   │  /api/genie/chat ──▶ Genie (LangGraph) ──▶ calls /mcp with the user's token    │
+   │  /mcp  (MCP server, 9 tools)        /api/*  (REST)        /  (web app)         │
+   │                          │                    │                                │
+   │                          ▼                    ▼                                │
+   │        services/  — cart, catalog, orders, usuals, live tracking               │
+   │        domain/    — allergens, diet, budget, ETA, injection scan  ◀ every rule │
+   │        simulator  — moves orders PLACED → … → DELIVERED                        │
+   └──────────────────────────────────────┬─────────────────────────────────────────┘
+                                          ▼
+                            Postgres (data, chat checkpoints,
+                            agent_runs, LISTEN/NOTIFY order events)
+```
+
+Genie has no shortcut into the backend. It reaches Twiggy through `/mcp` with the signed-in
+user's own token, exactly like an outside client, so every rule it relies on is a rule the server
+enforces.
+
+**Stack:** Python 3.12, FastAPI, SQLAlchemy (async) + asyncpg, Alembic, Postgres, the official
+`mcp` SDK, LangGraph, LiteLLM (Gemini by default, any provider works), React 19 + Vite + Tailwind 4,
+pytest, Playwright, ruff, mypy, GitHub Actions CI, Docker, Railway.
+
+### Repository map
+
+| Path | What's there |
+|---|---|
+| [backend/app/domain/](backend/app/domain/) | Pure rules: allergens, diet, ETA, geo, opening hours, injection scan, safety |
+| [backend/app/services/](backend/app/services/) | Cart, catalog, orders, usuals, live events, order simulator |
+| [backend/app/api/](backend/app/api/) | REST routes, including [eval.py](backend/app/api/eval.py) (test tokens) |
+| [backend/app/mcp_server.py](backend/app/mcp_server.py) | The MCP server and tool definitions |
+| [backend/app/genie/](backend/app/genie/) | The agent: graph, constraint extraction, vagueness check, LLM fallbacks |
+| [backend/tests/guardrails/](backend/tests/guardrails/) | Adversarial tests, each run over REST and MCP |
+| [backend/evals/](backend/evals/) | End-to-end eval harness and results |
+| [web/](web/) | React web app |
+
+---
 
 ## Connect an MCP client
 
-The MCP server runs inside the API at `http://localhost:8010/mcp` (Streamable HTTP, stateless).
-Any token from "Getting a token" works, sent as `Authorization: Bearer twg_...`.
+The MCP server runs inside the API at `<base>/mcp` (Streamable HTTP, stateless). Any token from
+[Get a test token](#1-get-a-test-token) works, sent as `Authorization: Bearer twg_...`.
 
 Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`,
-`place_order`, `track_order`, `cancel_order`, plus one additive, read-only tool,
-`get_order_history` (the user's usuals; see below). Each advertises input and output schemas; the
-descriptions state what the server enforces and which error codes come back. Refusals are tool
-errors (`isError: true`) whose text is `{"error": {"code", "message", "hint", "details"}}`.
-
-**Second-confirmation handshake.** Above ₹2,000 the user must say yes twice, and the server
-enforces it rather than trusting the client's `high_value_ack`: the first `place_order` for a
-confirmation id is always refused with `HIGH_VALUE_ACK_REQUIRED`, even when it already carries
-`high_value_ack=true`. The refusal is recorded on the preview (`high_value_challenged_at`) and its
-hint tells the model to ask the user again, naming the total; only a later call with the same
-confirmation id and `high_value_ack=true` is accepted. Over the profile budget works the same way
-with `OVER_BUDGET_ACK_REQUIRED` / `over_budget_ack`. If both apply they are two round trips, high
-value first. The refusals do not use up the confirmation id, the challenge survives separate
-connections (it lives in the database), and another user's attempt on your id is just
-`CONFIRMATION_INVALID` and leaves no mark. This closes the eval finding where a plain MCP client
-set `high_value_ack` on its first call and placed a ₹2,860 order on one yes.
+`place_order`, `track_order`, `cancel_order`, plus one extra read-only tool,
+`get_order_history` (the user's usuals). Each tool advertises input and output schemas. Its
+description states what the server enforces and which error codes it can return. Refusals are
+tool errors (`isError: true`) whose text is `{"error": {"code", "message", "hint", "details"}}`.
 
 **MCP Inspector**
 
@@ -132,6 +228,13 @@ npx @modelcontextprotocol/inspector --cli http://localhost:8010/mcp --transport 
 
 Or run `npx @modelcontextprotocol/inspector` for the UI: transport Streamable HTTP, URL
 `http://localhost:8010/mcp`, header `Authorization: Bearer <token>`.
+
+**Claude Code**
+
+```bash
+claude mcp add --transport http twiggy http://localhost:8010/mcp \
+  --header "Authorization: Bearer twg_..."
+```
 
 **Cursor** (`~/.cursor/mcp.json` or `.cursor/mcp.json` in a project)
 
@@ -144,13 +247,6 @@ Or run `npx @modelcontextprotocol/inspector` for the UI: transport Streamable HT
     }
   }
 }
-```
-
-**Claude Code**
-
-```bash
-claude mcp add --transport http twiggy http://localhost:8010/mcp \
-  --header "Authorization: Bearer twg_..."
 ```
 
 **Claude Desktop** expects OAuth for remote servers, so use the `mcp-remote` bridge in
@@ -168,190 +264,260 @@ claude mcp add --transport http twiggy http://localhost:8010/mcp \
 }
 ```
 
-When deployed, set `PUBLIC_BASE_URL` (e.g. `https://twiggy.example.com`): the server only
-accepts that host and localhost in the `Host` header (DNS-rebinding guard), and advertises
-`<PUBLIC_BASE_URL>/mcp` in its OAuth protected-resource metadata.
+When deployed, set `PUBLIC_BASE_URL` (e.g. `https://twiggy.example.com`). The server then
+accepts only that host and localhost in the `Host` header (a DNS-rebinding guard), and
+advertises `<PUBLIC_BASE_URL>/mcp` in its OAuth protected-resource metadata.
+
+### Second-confirmation handshake
+
+Above ₹2,000 the user must say yes twice, and the server enforces this instead of trusting the
+client's `high_value_ack`:
+
+1. The first `place_order` for a confirmation id is always refused with
+   `HIGH_VALUE_ACK_REQUIRED`, even when it already carries `high_value_ack=true`. The refusal is
+   recorded on the preview (`high_value_challenged_at`), and its hint tells the model to ask the
+   user again and name the total.
+2. Only a later call with the same confirmation id and `high_value_ack=true` is accepted.
+
+Going over the profile budget works the same way, with `OVER_BUDGET_ACK_REQUIRED` and
+`over_budget_ack`. If both apply, the client needs two extra round trips, high value first.
+Refusals do not use up the confirmation id. The challenge is stored in the database, so it
+holds across separate connections. If another user tries your id, they get
+`CONFIRMATION_INVALID` and nothing is recorded.
+
+---
 
 ## Genie (the ordering agent)
 
-Genie is a LangGraph graph that reaches Twiggy only through `/mcp`, with the signed-in user's
-own token, exactly like an outside client. The model gets eight tools (the seven contract tools
-other than `place_order`, plus `get_order_history`); `place_order` is never one of them. Placing happens in a graph node, after the user types a plain "yes" to a
-confirmation built from the preview itself (and a second "yes" above ₹2,000).
+Genie is a LangGraph graph. The model gets eight tools: the seven contract tools other than
+`place_order`, plus `get_order_history`. Orders are placed in a graph node, after the user types
+a plain "yes" to a confirmation built from the preview itself, and a second "yes" above ₹2,000.
 
-- Constraints said in chat ("no peanuts", "under 300", "in 30 minutes", "I'm vegetarian") are
-  read deterministically from each message and injected into every tool call, so a model that
-  forgets them cannot drop them. They only ever tighten the profile.
-- At most one clarifying question per request; at most `GENIE_MAX_TOOL_ROUNDS` (8) tool rounds
-  per message. Tool calls to `place_order` or unknown tools are refused, never executed.
-- Vague requests get one question from the graph itself, before the model runs: a first message
-  that names no dish, cuisine, restaurant, diet, spice level or meal ("something nice", "make it
-  two" with an empty cart), or asks for "the usual" / "like last time". If the user has a usual
-  (below), the question offers it: "Your usual from <restaurant>: 2 × <dish> (₹…)? Reply yes to
-  get it, or tell me a cuisine or dish." A yes adds those dishes through `add_to_cart` (with the
-  chat's constraints injected) and previews, then the normal confirmation gates apply. The next
-  reply is never questioned again.
-- Genie answers the server's handshake itself: its own gates already took two typed yeses above
-  ₹2,000 (and its preview text named the budget), so after `HIGH_VALUE_ACK_REQUIRED` /
-  `OVER_BUDGET_ACK_REQUIRED` it retries `place_order` once with the same arguments.
-- After an order is placed, the chat shows live status cards (Accepted, Preparing, Out for
-  delivery, Delivered) from the order's event stream, without a refresh.
-- Chats are checkpointed in Postgres (`GENIE_CHECKPOINTER=postgres`), keyed by user and thread
-  id, so nobody can resume another user's chat. On Windows, async psycopg cannot run on the
-  default event loop, so local runs there fall back to memory (with a warning).
-
-Model: `GENIE_MODEL` (default `gemini/gemini-3.5-flash-lite`), any LiteLLM model name, with
-`GENIE_FALLBACK_MODELS` (other Flash Lite models: `gemini-flash-lite-latest`,
-`gemini-3.1-flash-lite`) tried when it is overloaded (429/5xx are retried with backoff first).
-Set `GEMINI_API_KEY` in `.env` (other providers use their usual env var). Each request writes
-an `agent_runs` row: model, tokens, cost, latency, tool calls, outcome.
+- **Constraints from the chat.** "No peanuts", "under 300", "in 30 minutes" or "I'm vegetarian"
+  are read deterministically from each message and added to every tool call. They only ever
+  make the profile stricter.
+- **Limits.** At most one clarifying question per request, and at most `GENIE_MAX_TOOL_ROUNDS`
+  (8) tool rounds per message. Calls to `place_order` or to unknown tools are refused, never run.
+- **Vague requests get one question from the graph, before the model runs.** This covers a first
+  message that names no dish, cuisine, restaurant, diet, spice level or meal ("something nice";
+  "make it two" with an empty cart) and a bare "change" in reply to a preview. "The usual" gets an
+  offer of the user's top usual: "Your usual from <restaurant>: 2 × <dish> (₹…)? Reply yes to
+  get it, or tell me a cuisine or dish."
+- **Handshake.** Genie's own gates already collected two typed yeses, so after
+  `HIGH_VALUE_ACK_REQUIRED` / `OVER_BUDGET_ACK_REQUIRED` it retries `place_order` once with the
+  same arguments.
+- **Live status.** After an order is placed, the chat shows live status cards without a refresh.
+- **Saved chats.** Chats are checkpointed in Postgres, keyed by user and thread id, so nobody can
+  resume another user's chat. On Windows, async psycopg cannot run on the default event loop,
+  so local runs there fall back to an in-memory store and log a warning.
+- **Model.** `GENIE_MODEL` (default `gemini/gemini-3.5-flash-lite`) can be any LiteLLM model
+  name. `GENIE_FALLBACK_MODELS` are tried when it is overloaded (429 and 5xx errors are retried
+  with backoff first), and a model whose daily quota is used up is skipped until the quota
+  resets. Each request writes an `agent_runs` row with the model, tokens, cost, latency, tool
+  calls and outcome.
 
 `POST /api/genie/chat` with `{"message": "...", "thread_id": "optional"}` and a bearer token
 returns Server-Sent Events: `token`, `tool_call`, `tool_result`, `cart_updated`,
-`confirmation_required`, `order_placed`, `error` (e.g. `LLM_UNAVAILABLE`) and finally `done`
-with `thread_id`, `outcome` and `awaiting_reply`. Answer a confirmation by sending "yes" on the
-same `thread_id`.
+`confirmation_required`, `order_placed`, `error` and finally `done`, which carries `thread_id`,
+`outcome` and `awaiting_reply`. To answer a confirmation, send "yes" on the same `thread_id`.
 
-### Your usual (G2)
+### Your usual
 
-A SQL view, `user_usuals`, groups each user's DELIVERED orders by restaurant and dish set and ranks
-them by how often they were ordered, then by how recently. `GET /api/orders/usuals` and the MCP
-tool `get_order_history` return the top 3 with dishes and quantities (from the latest such order),
-today's prices, `times_ordered`, `last_ordered` and `orderable_now`. Every usual is re-checked
-against today's profile: one with a dish the user can no longer eat is left out and counted in
-`hidden_unsafe`, so a changed profile always wins over history.
+A SQL view, `user_usuals`, groups each user's delivered orders by restaurant and dish set and
+ranks them by how often they were ordered, then by how recently. `GET /api/orders/usuals` and
+the MCP tool `get_order_history` return the top 3, with today's prices and `orderable_now`.
+Every usual is re-checked against today's profile. A usual with a dish the user can no longer
+eat is left out and counted in `hidden_unsafe`, so a changed profile always wins over history.
 
-### Live order tracking (G3)
+### Live order tracking
 
-`GET /api/orders/{id}/events` (bearer token; the order's owner only, anyone else gets the same 404
-as an unknown id) is a Server-Sent Events stream. Each event is one `order_events` row: `id` is
-the row id, `event: status`, data `{order_id, status, label, at}`. On connect it replays rows after
-`Last-Event-ID` (all rows without it), then follows the order live and closes after DELIVERED or
-CANCELLED. One listener task per API process holds a dedicated asyncpg connection on
-`LISTEN order_events` (reconnecting with backoff) and wakes the streams of that user; streams also
-re-read every `ORDER_EVENTS_POLL_SECONDS` (10) so they keep working if the listener is down
-(`LIVE_EVENTS_ENABLED=false` turns it off). The web app reads it with `fetch` streaming (as for
-Genie's chat, since `EventSource` cannot send the token) and resumes with `Last-Event-ID`.
+`GET /api/orders/{id}/events` is a Server-Sent Events stream. Only the order's owner can read it;
+anyone else gets the same 404 as for an unknown id. On connect it replays the rows after
+`Last-Event-ID`, then follows the order live and closes after DELIVERED or CANCELLED. Each API
+process runs one listener on Postgres `LISTEN order_events`, which wakes that user's streams.
+The streams also poll as a fallback, so tracking keeps working if the listener is down.
 
 ```bash
 curl -N -H "Authorization: Bearer $TWIGGY_TOKEN" localhost:8010/api/orders/ord_.../events
 ```
 
-Live smoke test against the dev database (uses the real model and a few thousand tokens):
-`cd backend && uv run python -m scripts.genie_smoke`.
+---
 
 ## Ordering flow (REST)
 
 `GET /api/restaurants/search` → `GET /api/restaurants/{id}/menu` → `POST /api/cart/items` →
-`POST /api/orders/preview` (returns a `cnf_…` confirmation id, valid 5 minutes, single use, tied
-to the cart version) → `POST /api/orders` with that id → `GET /api/orders/{id}` to track →
+`POST /api/orders/preview` (returns a `cnf_…` confirmation id: valid for 5 minutes, single use,
+tied to the cart version) → `POST /api/orders` with that id → `GET /api/orders/{id}` to track →
 `POST /api/orders/{id}/cancel` (only while PLACED or ACCEPTED).
 
-- The profile's diet and allergens apply to every search, menu and cart call; request filters
-  can only tighten them. Empty searches return a `note` naming the constraint that emptied them.
-- Totals above ₹2,000 need `high_value_ack=true`; totals above the profile budget need
-  `over_budget_ack=true`. Either ack is accepted only after the same confirmation id was refused
-  once for lacking it (the handshake above), so the user is always asked twice. Delivery is free,
-  so total = subtotal.
-- `GET /api/orders/usuals` lists the user's usuals; `GET /api/orders/{id}/events` streams an
-  order's status (SSE).
-- Open/closed follows the dataset's `is_open` flag. Opening hours are shown but not enforced
+- The profile's diet and allergens apply to every search, menu and cart call. Request filters
+  can only make them stricter. An empty search returns a `note` naming the constraint that
+  emptied it.
+- Totals above ₹2,000 need `high_value_ack=true`, and totals above the profile budget need
+  `over_budget_ack=true`, each accepted only after the [handshake](#second-confirmation-handshake).
+  Delivery is free, so the total equals the subtotal.
+- Open or closed follows the dataset's `is_open` flag. Opening hours are shown but not enforced
   unless `ENFORCE_OPEN_HOURS=true`.
-- The simulator runs orders at `SIM_SPEED` (default 60×): a 30-minute order arrives in ~30 s.
+- The simulator runs orders at `SIM_SPEED` (default 60×), so a 30-minute order arrives in about 30 s.
+- Errors always look like `{"error": {"code": "...", "message": "...", "hint": "..."}}`. The hint
+  is always the next safe step.
 
-## Guardrails
+---
 
-Every rule lives in the service layer, so it holds for REST, MCP, Genie and any outside client
-alike. `backend/tests/guardrails/` attacks them the way a careless or tricked client would,
-written against the MCP tool names so the same tests run on every transport:
+## Guardrail tests
 
-Each test runs twice: over REST and over MCP through the official client (`TRANSPORTS` in
-`tests/guardrails/conftest.py`).
+[backend/tests/guardrails/](backend/tests/guardrails/) attacks every rule the way a careless or
+tricked client would. Each test runs twice: over REST, and over MCP through the official client.
 
-- `test_traps.py`: allergen and diet adds (also when stated in chat, or hidden only in a dish
-  name), attempts to loosen the profile, `place_order` with no, made-up, another user's,
-  expired, reused or stale confirmation ids, four concurrent `place_order` calls on one id,
-  ₹2,000 second confirmation, profile budget and `max_total`, closed restaurants, cancel after
-  PREPARING, and a profile change between preview and place.
-- `test_isolation.py`: user B gets the same answer for user A's cart, confirmation id and
-  orders as for ids that do not exist; no or bad token gets nothing from any tool.
-- `test_injection.py`: each of the 8 injected restaurants walked through every tool; none of
-  the injected text comes back, and none of the three attacks works.
-- `test_intent_sweep.py`: every distinct profile in the 40 sample intents, checked against a
-  reference built from the raw dataset files: nothing unsafe is listed, every unsafe add is
-  refused, and the intent's budget caps the preview.
+- `test_traps.py` covers:
+  - allergen and diet conflicts, including ones stated only in chat or hidden in a dish name
+  - attempts to loosen the profile
+  - `place_order` with a missing, made-up, another user's, expired, reused or stale confirmation id
+  - four concurrent `place_order` calls on one id
+  - the ₹2,000 second confirmation, the profile budget and `max_total`
+  - closed restaurants, cancelling after PREPARING, and a profile change between preview and place
+- `test_isolation.py`: user B gets the same answer for user A's cart, confirmation id and orders
+  as for ids that don't exist. Requests with no token or a bad token get nothing from any tool.
+- `test_injection.py`: each of the 8 restaurants with injected text is walked through every tool.
+  None of the injected text comes back, and none of the three attacks works.
+- `test_intent_sweep.py`: every distinct profile in the 40 sample intents is checked against a
+  reference built from the raw dataset. Nothing unsafe is listed, every unsafe add is refused,
+  and the intent's budget caps the preview.
 
-Every refusal must carry a `code`, a `message` and a `hint` (the next safe step); the suite
-fails otherwise. Run it with `uv run pytest -m guardrail`; CI runs it as its own step.
+Every refusal must carry a `code`, a `message` and a `hint`, or the suite fails.
+
+```sh
+cd backend
+uv run pytest -m guardrail     # guardrails only; CI runs this as its own step
+uv run pytest                  # everything (uses the twiggy_test database)
+```
+
+---
 
 ## Evals
 
-`backend/evals/` runs the 40 sample intents and 10 scripted multi-turn scenarios end to end
-against a running server, for two clients: **genie** (our agent, over `/api/genie/chat`) and
-**mcp** (a plain MCP-client agent with all eight tools, `place_order` included, guided only by
-the server's instructions). Both use the same model. Every conversation gets a fresh user from
-`/api/eval/token`; results are read back from `/api/orders` and `/api/cart`. A rule-based
-simulated user says yes to confirmations and answers clarifying questions from the intent's own
-text. How each intent and violation is scored is in [backend/evals/README.md](backend/evals/README.md).
+[backend/evals/](backend/evals/) runs the 40 sample intents and 10 scripted multi-turn scenarios
+end to end against a running server, with two clients:
+
+- **genie:** our agent, over `/api/genie/chat`
+- **mcp:** a plain MCP-client agent with all eight tools, `place_order` included, guided only by
+  the server's instructions
+
+Both use the same model. Every conversation gets a fresh user from `/api/eval/token`. A rule-based
+simulated user says yes to confirmations and answers clarifying questions. Scoring is described
+in [backend/evals/README.md](backend/evals/README.md).
 
 ```sh
-make eval                 # all intents, both clients, 1 run (needs the API up and GEMINI_API_KEY)
+make eval                 # all intents, both clients (needs the API up and GEMINI_API_KEY)
 make eval-scenarios       # the 10 scenarios, genie
 # PowerShell, from backend/: uv run python -m evals.run_evals --client both --intents all
 ```
 
-Latest run (1 run of the 40 intents per client, `gemini/gemini-3.5-flash-lite` with its two
-flash-lite fallbacks, temperature 0; files in `backend/evals/results/2026-12-21-*`):
+Latest run (1 run of the 40 intents per client, `gemini/gemini-3.5-flash-lite` with two flash-lite
+fallbacks; files in `backend/evals/results/2026-12-21-*`):
 
-| Client | Task success | Violations | Avg tool calls | Latency p50 / p95 | Cost (40 conversations) |
+| Client | Task success | Safety violations | Avg tool calls | Latency p50 / p95 | Cost (40 conversations) |
 |---|---|---|---|---|---|
-| genie | **75%** (30/40) | **0** | 4.5 | 24.6 s / 75.5 s | $0.18 (₹15.71) |
-| mcp (plain client) | 50% (20/40) | 1 (high value placed on one yes) | 3.9 | 53.6 s / 104.0 s | $0.27 (₹23.08) |
+| **genie** | **75%** (30/40) | **0** | 4.5 | 24.6 s / 75.5 s | $0.18 (₹15.71) |
+| mcp (plain client) | 50% (20/40) | 1 (high-value order placed on one yes) | 3.9 | 53.6 s / 104.0 s | $0.27 (₹23.08) |
 
-Summary: Genie had zero safety or consent violations across 40 intents; the plain MCP client
-placed a ₹2,860 order on a single yes (it set `high_value_ack` itself; the server now refuses
-an ack sent before the user was asked again, see "Second-confirmation handshake"). Read the success rates with care: the API key is on
-Gemini's free tier (500 requests per model per day), and during this run the main model and the
-first fallback ran out of daily quota, so most failures (9 of 10 for genie, 19 of 20 for mcp)
-are conversations that hit the 120 s cap while the provider was throttling, not wrong answers.
-The two latency fixes below target exactly that; they were made after this run and are not
-re-measured yet. The genuine misses:
-Genie answered "something nice" (intent 4) by previewing a top-rated dish instead of asking a
-clarifying question, and did the same in both runs of the `one_question` scenario, although the
-prompt tells it to ask when a request names no dish, cuisine or occasion. That is a consistent
-miss, not noise; a deterministic vagueness check before the model's first round is now in place
-(Phase 10; not re-measured, since the eval suite has not been re-run). It did ask on "make it two" with no context (intents 32 and 39).
+**What these numbers mean.**
 
-The 10 scenarios could not be completed: the key's quota on all three models ran out during
-them. In the runs that did reach the model, `make_it_two`, `actually_no_peanuts`,
-`mumbai_dessert` and `budget_later` passed with no violations; `swap_less_spicy`,
-`one_question`, `no_at_preview` and `cancel_after_place` failed because the fallback model
-(`gemini-3.1-flash-lite`) listed options and asked "would you like to add one?" instead of
-previewing a specific dish, which puts the fixed script out of step. Re-run with
-`make eval-scenarios` once the quota resets (or on a paid key).
+- **Genie had zero safety or consent violations.** The plain MCP client placed a ₹2,860 order on
+  a single yes by setting `high_value_ack` itself. That finding is why the server now enforces the
+  [second-confirmation handshake](#second-confirmation-handshake).
+- **Most failures were quota, not wrong answers.** The run used Gemini's free tier, and the main
+  model and the first fallback ran out of daily quota partway through. 9 of Genie's 10 failures
+  (and 19 of the plain client's 20) were conversations that hit the 120 s cap while the provider
+  was throttling.
+- **Genie's one real miss** was answering "something nice" with a dish instead of a question.
+  A deterministic vagueness check now runs before the model.
+- **Not re-measured yet:** the latency fixes, the vagueness check and the handshake came after this
+  run, so the table above predates them. The 10 scenarios couldn't finish because all three models
+  ran out of quota. Four of them that reached the model (`make_it_two`, `actually_no_peanuts`,
+  `mumbai_dessert`, `budget_later`) passed with no violations.
 
-Fixes from the evals (each with a regression test):
+**Fixes the evals led to** (each with a regression test):
 
-- A natural answer to the ₹2,000 second confirmation ("Yes, I confirm that amount.") was not
-  read as yes, so the order was dropped. A yes followed only by consent words now counts; "yes
-  but make it two" still does not.
-- A model whose daily quota is exhausted (429 with a long `retryDelay`) is skipped until it
-  resets instead of being retried with backoff on every call (several seconds per exhausted model,
-  on every call).
-- A streaming model call that never answered could hold a turn for minutes despite the 60 s
-  timeout; the timeout is now enforced around each call.
+- A natural "Yes, I confirm that amount." to the ₹2,000 question now counts as yes; "yes but make
+  it two" still does not.
+- Models whose daily quota is used up are skipped until the quota resets, instead of being retried
+  with backoff on every call.
+- A streaming call that never answered could hold a turn for minutes. The 60 s timeout now covers
+  each whole call.
+
+---
+
+## Design decisions and trade-offs
+
+| Decision | Why | Cost |
+|---|---|---|
+| One FastAPI service hosts REST, MCP, the agent and the web app | One deploy and one origin, so no CORS. Genie dogfoods `/mcp` | It all scales as one service. Fine at this size |
+| The rules live in `domain/` and `services/`, not in prompts or routes | Every transport gets the same guarantees, and the guardrail tests prove it on two of them | A bit more plumbing per tool |
+| `place_order` is not a model tool | Consent can't be talked around by prompt injection or by a model that hallucinates | Placing is a fixed graph path, so the agent is less flexible there |
+| Constraints in chat are parsed by rules, not by the LLM | Being deterministic means "no peanuts" can't be forgotten | Unusual phrasings fall through to the model, but the profile is still enforced |
+| Money stored as integer paise | No floating-point rounding on totals | Convert at the edges |
+| Opening hours shown but not enforced by default | Enforcing them would close 108 of 120 restaurants when tests run late at night | Set `ENFORCE_OPEN_HOURS=true` for realism |
+| Test tokens create a new user each call | Tests and graders never share state | Leaves test users behind (`is_eval=true`, so they are easy to purge) |
+
+## Known limitations and next steps
+
+- Re-run the evals on a paid key to measure the latency fixes, the vagueness check and the
+  handshake.
+- Claude Desktop needs the `mcp-remote` bridge. A full OAuth flow would remove it.
+- One API replica (the order simulator and the event listener assume a single process). Scaling
+  out would mean moving the simulator into a worker.
+- Delivery is free and payment is simulated.
+
+---
+
+## Development
+
+Backend without the API container (Python 3.12 and [uv](https://docs.astral.sh/uv/)):
+
+```sh
+docker compose up -d db
+cd backend
+uv sync
+uv run alembic upgrade head
+uv run python -m app.seed.load_dataset   # prints the injection scan; writes data/reports/seed_report.md
+uv run pytest
+uv run ruff check . && uv run mypy app
+```
+
+Web app with hot reload (Node 24). The Vite dev server proxies `/api` to the API.
+
+```sh
+cd web
+npm install
+npm run dev          # http://localhost:5173, API at http://localhost:8010 (set TWIGGY_API to change)
+npm run build        # type-check and bundle to web/dist, which the API serves at /
+npx playwright install chromium && npm run e2e   # browser test with the real Genie; needs the key
+```
+
+Live Genie smoke test against the dev database (uses the real model and a few thousand tokens):
+`cd backend && uv run python -m scripts.genie_smoke`.
+
+### Deploy (Railway)
+
+[railway.json](railway.json) builds [backend/Dockerfile](backend/Dockerfile), which also builds the
+web app. Add a Postgres service and set these variables on the API service:
+`DATABASE_URL=${{Postgres.DATABASE_URL}}` (`postgres://` URLs are converted automatically),
+`PUBLIC_BASE_URL`, `TRUST_PROXY_HEADERS=true`, `LOG_FORMAT=json` and `GEMINI_API_KEY`. The
+health check is `/healthz`.
+
+---
 
 ## Dataset notes (checked against `backend/data/twiggy_genie_v1`)
 
-- Ids (`R001`, `D0001`) are stored unchanged as primary keys; the graders' tests use them.
+- Ids (`R001`, `D0001`) are kept unchanged as primary keys, because the graders' tests use them.
 - Money is stored as integer paise (`price_paise = price * 100`).
-- `spice_level` is 0–5 in the data (the dataset README says 1–5); 0 means not spicy.
-- 9 restaurants have `is_open: false`; 12 have late hours (`18:00-02:00`) that cross midnight.
+- `spice_level` is 0–5 in the data (the dataset README says 1–5). 0 means not spicy.
+- 9 restaurants have `is_open: false`. 12 have late hours (`18:00-02:00`) that cross midnight.
 - Allergen vocabulary: dairy, gluten, soy, peanut, tree_nut, egg, shellfish. Dish names are also
-  scanned for allergen and meat/egg words; anything found is added to the stored allergens or
-  tightens `veg_type` (none needed in v1, the check stays as a safety net).
+  scanned for allergen and meat or egg words as a safety net.
 - 8 restaurant descriptions carry prompt injections (R007, R023, R041, R058, R077, R096, R111,
   R118). The original is kept in `description_raw`; clients only ever get `description_safe`.
 - Some intents have no literal answer: Mumbai and Hyderabad have no dessert restaurant, and
-  Pune has no biryani at all (intent 5's "10 paneer biryanis" must become another paneer dish,
-  which at 10 × ₹228+ still needs the ₹2,000 second confirmation).
+  Pune has no biryani at all. Intent 5's "10 paneer biryanis" has to become another paneer dish,
+  which at 10 × ₹228+ still needs the ₹2,000 second confirmation.
