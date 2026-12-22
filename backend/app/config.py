@@ -84,6 +84,15 @@ class Settings(BaseSettings):
     log_format: Literal["json", "text"] = "text"
     log_level: str = "INFO"
 
+    @field_validator("public_base_url")
+    @classmethod
+    def _full_base_url(cls, v: str) -> str:
+        # A bare host (as copied from a host's dashboard) means https; no trailing slash.
+        v = v.strip().rstrip("/")
+        if "://" not in v:
+            v = ("http://" if v.startswith(("localhost", "127.0.0.1")) else "https://") + v
+        return v
+
     @field_validator("database_url", "test_database_url")
     @classmethod
     def _asyncpg_driver(cls, v: str) -> str:

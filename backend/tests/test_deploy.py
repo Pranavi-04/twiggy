@@ -31,3 +31,10 @@ def test_request_id_header_echoed_and_generated() -> None:
     r = c.get("/api/nope", headers={"x-request-id": "abc"})
     assert r.status_code == 404 and r.headers["x-request-id"] == "abc"
     assert len(c.get("/api/nope").headers["x-request-id"]) == 32
+
+
+def test_public_base_url_bare_host_gets_https() -> None:
+    host = "twiggy-production-531c2a71.up.railway.app"
+    assert Settings(public_base_url=host).public_base_url == f"https://{host}"
+    assert Settings(public_base_url=f"https://{host}/").public_base_url == f"https://{host}"
+    assert Settings(public_base_url="localhost:8010").public_base_url == "http://localhost:8010"
