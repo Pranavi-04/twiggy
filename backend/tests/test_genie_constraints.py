@@ -1,4 +1,5 @@
-"""Constraints read from chat text: every sample intent, false friends, and merge rules."""
+"""Constraints read from chat text: every sample intent, false friends, and merge rules.
+Also the graph's small pure helpers: vague edits, the repeat guard, the stop message."""
 
 import json
 
@@ -6,8 +7,9 @@ import pytest
 
 from app.config import get_settings
 from app.genie.constraints import SessionConstraints, extract_constraints
-from app.genie.graph import classify_reply
+from app.genie.graph import classify_reply, guard_repeat_add, stop_text
 from app.genie.mcp_tools import inject, simplify_schema
+from app.genie.vague import is_vague_edit
 
 INTENTS = json.loads((get_settings().dataset_dir / "intents.json").read_text(encoding="utf-8"))
 
@@ -93,15 +95,66 @@ def test_non_veg_is_not_veg() -> None:
     assert extract_constraints("non-vegetarian thali").diet is None
 
 
-def test_merge_only_tightens() -> None:
-    a = extract_constraints("I am vegetarian, no peanuts, under 300")
+def test_merge_tightens_who_and_takes_the_latest_order_limits() -> None:
+    """Diet and allergens only tighten; a newly stated budget replaces the old one (it used to
+    be the lower of the two, so "under 500" outlived a later "under 1k")."""
+    a = extract_constraints("I am vegetarian, no peanuts, under 300, spicy, in 30 minutes")
     b = extract_constraints("non veg is fine, under 500, jain")
     m = a.merge(b)
     assert m.diet == "jain"
     assert m.allergens == {"peanut"}
-    assert m.max_total == 300
+    assert m.max_total == 500, "the latest budget wins"
+    assert (m.max_eta_min, m.spice_min) == (30, 3), "limits not restated are kept"
     assert SessionConstraints().merge(a) == a
     assert SessionConstraints.from_dict(m.to_dict()) == m
+    # Spice is one pair: "mild" after "spicy" is mild, not both at once.
+    mild = m.merge(extract_constraints("something mild"))
+    assert (mild.spice_min, mild.spice_max) == (None, 2)
+    # A later, lower budget also wins, and a message without one keeps the current one.
+    assert m.merge(extract_constraints("under 200")).max_total == 200
+    assert m.merge(extract_constraints("add a coke")).max_total == 500
+
+
+def test_next_order_drops_only_the_order_limits() -> None:
+    c = extract_constraints("vegetarian, no peanuts, spicy, under 500, in 30 minutes")
+    n = c.for_next_order()
+    assert (n.diet, n.allergens) == ("veg", {"peanut"})
+    assert (n.max_total, n.max_eta_min, n.spice_min, n.spice_max) == (None, None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("text", "total"),
+    [
+        ("under 1k", 1000),
+        ("want something spicy inder 1k", 1000),  # the live chat's typo
+        ("under 1,000", 1000),
+        ("below 1.5k", 1500),
+        ("2K max", 2000),
+        ("less than 2 K please", 2000),
+        ("under ₹1,000", 1000),
+        ("under rs. 1,000", 1000),
+        ("under rs 1000", 1000),
+        ("under 1000/-", 1000),
+        ("biryani 800/- max", 800),
+        ("within 1k", 1000),
+        ("undr 400", 400),
+        ("unde 400", 400),
+        ("bellow 300", 300),
+        ("₹1,200 budget", 1200),
+        ("1.5k budget", 1500),
+        ("under 5k", 5000),
+        ("under 300 or under 250", 250),
+        # Not money:
+        ("under 30 min", None),
+        ("within 45 mins", None),
+        ("under 5", None),
+        ("under 5 km", None),
+        ("within 1 hour", None),
+        ("table for 4", None),
+    ],
+)
+def test_budget_phrases(text: str, total: int | None) -> None:
+    assert extract_constraints(text).max_total == total
 
 
 def test_injection_into_tool_calls() -> None:
@@ -112,6 +165,11 @@ def test_injection_into_tool_calls() -> None:
     a = inject("add_to_cart", {"dish_id": "D0001", "exclude_allergens": "dairy"}, c)
     assert a["exclude_allergens"] == ["dairy", "peanut"] and a["diet"] == "veg"
     assert inject("preview_order", {"max_total": 500}, c)["max_total"] == 300
+    # The user's latest limit wins over a model that remembers an older one.
+    assert inject("preview_order", {"max_total": 500}, extract_constraints("under 1k")) == {
+        "max_total": 1000
+    }
+    assert inject("preview_order", {"max_total": 500}, SessionConstraints()) == {"max_total": 500}
     assert inject("preview_order", {}, c)["max_total"] == 300
     assert inject("view_cart", {}, c) == {}
 
@@ -151,3 +209,57 @@ def test_schema_simplification() -> None:
         "properties": {"a": {"anyOf": [{"type": "string"}, {"type": "null"}], "title": "A"}},
     }
     assert simplify_schema(s) == {"type": "object", "properties": {"a": {"type": "string"}}}
+
+
+@pytest.mark.parametrize(
+    ("text", "vague"),
+    [
+        ("change", True),
+        ("change it", True),
+        ("Change this please", True),
+        ("something else", True),
+        ("different", True),
+        ("I want something different", True),
+        ("no, something else", True),
+        ("make it two", False),
+        ("change it to 2", False),
+        ("remove the naan", False),
+        ("add a coke", False),
+        ("change the restaurant", False),
+        ("something else, maybe biryani", False),
+        ("want something restuarent", False),
+        ("add to cart", False),
+        ("yes", False),
+    ],
+)
+def test_vague_edits(text: str, vague: bool) -> None:
+    assert is_vague_edit(text, frozenset({"naan", "coke", "biryani"})) is vague
+
+
+def test_a_repeated_add_becomes_a_set() -> None:
+    args = {"dish_id": "D0412", "quantity": 1, "replace_cart": True}
+    assert guard_repeat_add(args, []) == args
+    assert guard_repeat_add(args, ["D0412"]) == {**args, "mode": "set"}
+    assert guard_repeat_add({**args, "dish_id": "d0412 "}, ["D0412"])["mode"] == "set"
+    assert guard_repeat_add({**args, "mode": "set", "quantity": 0}, ["D0412"])["quantity"] == 0
+    assert guard_repeat_add(args, ["D0411"]) == args
+
+
+def test_stop_text_is_built_from_the_cart_and_the_error() -> None:
+    cart = {
+        "items": [
+            {"name": "Chole Bhature (Special)", "quantity": 1},
+            {"name": "Kadai Paneer (Special)", "quantity": 1},
+        ],
+        "total_display": "₹514",
+    }
+    over = {"code": "OVER_MAX_TOTAL", "message": "...", "details": {"max_total": 500.0}}
+    assert stop_text(cart, over, SessionConstraints()) == (
+        "I couldn't finish: your cart has 1 × Chole Bhature (Special) + 1 × Kadai Paneer "
+        "(Special) = ₹514, above your limit of ₹500. Remove a dish, or tell me a higher limit."
+    )
+    other = {"code": "DISH_UNAVAILABLE", "message": "Naan is not available.", "hint": "Pick X."}
+    text = stop_text(cart, other, SessionConstraints())
+    assert text.startswith("I couldn't finish: Naan is not available. Pick X. Your cart has 1 ×")
+    assert "your cart is empty" in stop_text({"items": []}, None, SessionConstraints())
+    assert "bit more" not in stop_text(None, {"code": "TOOL_NOT_ALLOWED"}, SessionConstraints())

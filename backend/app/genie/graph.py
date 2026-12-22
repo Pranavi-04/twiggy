@@ -2,8 +2,11 @@
 
     START -> extract_constraints -> triage -> agent <-> tools
     triage: a vague first message -> one clarifying question (offering the user's usual) -> END
+            a bare "change" to a preview -> one question (what to change?) -> END
             "yes" to an offered usual -> add_usual -> present_preview
                                       tools -> present_preview -> confirm_gate
+    agent / tools: out of tool rounds, a repeated failing call, or an empty reply -> stop -> END
+                   (stop explains, from the real cart and the last error, why it gave up)
     confirm_gate: yes -> (present_high_value -> high_value_gate: yes ->) place
                   no  -> END (nothing ordered)
                   anything else -> extract_constraints (a new turn)
@@ -15,12 +18,13 @@ model, so the user always confirms the real items and total.
 """
 
 import json
+import logging
 import operator
 import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Protocol, TypedDict
 
-from langgraph.config import get_stream_writer
+from langgraph.config import get_config, get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
@@ -28,10 +32,16 @@ from langgraph.types import Command, interrupt
 from app.genie.constraints import SessionConstraints, extract_constraints
 from app.genie.llm import LLM, Message
 from app.genie.mcp_tools import LLM_TOOLS, ToolResult, for_llm, inject
-from app.genie.vague import is_vague, wants_usual
+from app.genie.vague import is_vague, is_vague_edit, wants_usual
 
 HIGH_VALUE_RUPEES = 2000
 RETRY_PREVIEW_CODES = frozenset({"CONFIRMATION_EXPIRED", "CART_CHANGED", "PRICE_CHANGED"})
+# Errors made by the graph, not the server (a blocked tool, unparsable arguments). They do not
+# count toward "the same error twice", so the model gets a chance to correct itself.
+GRAPH_ERROR_CODES = frozenset({"TOOL_NOT_ALLOWED", "INVALID_ARGUMENT", "NOT_RUN"})
+EDIT_QUESTION = "What would you like to change: a dish, the quantity, or the restaurant?"
+
+log = logging.getLogger("twiggy.genie")
 # The server's handshake codes, and the ack each one waits for.
 ACK_FLAGS = {
     "HIGH_VALUE_ACK_REQUIRED": "high_value_ack",
@@ -66,6 +76,10 @@ class GenieState(TypedDict, total=False):
     prev_outcome: str | None  # how the previous turn ended, read by triage
     offered_usual: dict[str, Any] | None  # the usual Genie's question offered, if any
     order: dict[str, Any] | None
+    # This user message's tool bookkeeping, reset by extract_constraints: dishes added
+    # ("added"), failed calls by key ("failed"), error codes seen ("codes"), the last server
+    # error ("error") and why the turn stopped early ("stop": rounds / loop / empty).
+    turn: dict[str, Any]
 
 
 # --- Reply classification -------------------------------------------------------------------
@@ -173,14 +187,18 @@ Rules:
   End every buying turn with preview_order. You cannot place orders yourself: after
   preview_order, Twiggy shows the user the order and asks them to confirm.
 - Never say an order is placed, confirmed or on its way.
-- For "make it two" or "swap X", use view_cart, then add_to_cart with mode="set".
+- add_to_cart adds to what is already in the cart (mode="add"): calling it again adds another
+  copy. For "make it two" use mode="set"; to remove a dish use mode="set", quantity=0; to swap
+  a dish, set the old one to 0, then add the new one. replace_cart=true only empties a cart
+  holding ANOTHER restaurant's dishes. Use view_cart when unsure what is in the cart.
+- When a tool returns an error, follow its hint; never repeat a call that failed.
 - For "the usual" or "like last time", call get_order_history and offer the top usual.
 - If nothing safe matches, say so plainly and offer the closest safe alternative.
-- Keep replies short and friendly.{rounds_note}
+- Keep replies short and friendly.
 """
 
 
-def system_message(state: GenieState, tools_left: bool) -> Message:
+def system_message(state: GenieState) -> Message:
     c = SessionConstraints.from_dict(state.get("constraints"))
     clarify_note = ""
     if state.get("clarifications_asked", 0) >= 1:
@@ -189,14 +207,7 @@ def system_message(state: GenieState, tools_left: bool) -> Message:
             " Pick sensible defaults (the profile's budget, the highest-rated safe match), say"
             " which default you used, and continue."
         )
-    rounds_note = (
-        ""
-        if tools_left
-        else "\n- You have used every tool call for this message: answer the user now."
-    )
-    text = SYSTEM_PROMPT.format(
-        constraints=c.describe(), clarify_note=clarify_note, rounds_note=rounds_note
-    )
+    text = SYSTEM_PROMPT.format(constraints=c.describe(), clarify_note=clarify_note)
     return {"role": "system", "content": text}
 
 
@@ -246,6 +257,80 @@ def preview_text(p: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _rupees(x: Any) -> str:
+    v = float(x)
+    return f"₹{int(v):,}" if v.is_integer() else f"₹{v:,.2f}"
+
+
+def cart_line(cart: dict[str, Any] | None) -> str:
+    """'1 × Chole Bhature + 1 × Kadai Paneer = ₹514', or '' for an empty cart."""
+    items = (cart or {}).get("items") or []
+    if not items:
+        return ""
+    dishes = " + ".join(f"{it.get('quantity')} × {it.get('name')}" for it in items)
+    return f"{dishes} = {(cart or {}).get('total_display', '')}"
+
+
+def stop_text(
+    cart: dict[str, Any] | None, error: dict[str, Any] | None, c: SessionConstraints
+) -> str:
+    """Why Genie stopped, built from the real cart and the last error, never by the model."""
+    line = cart_line(cart)
+    code = (error or {}).get("code")
+    if code == "OVER_MAX_TOTAL" and error:
+        limit = (error.get("details") or {}).get("max_total") or c.max_total
+        has = f"your cart has {line}" if line else "the order"
+        above = f", above your limit of {_rupees(limit)}" if limit else ", above your limit"
+        return f"I couldn't finish: {has}{above}. Remove a dish, or tell me a higher limit."
+    if error and code not in GRAPH_ERROR_CODES:
+        why = " ".join(str(error[k]).strip() for k in ("message", "hint") if error.get(k))
+        cart_note = f" Your cart has {line}." if line else ""
+        return f"I couldn't finish: {why}{cart_note} Tell me what you'd like to change."
+    if line:
+        return (
+            f"I couldn't finish that in one go. Your cart has {line}. "
+            "Tell me what to change, or ask me to show the order."
+        )
+    return (
+        "I couldn't finish that in one go, and your cart is empty. "
+        "Tell me a dish or a restaurant to start with."
+    )
+
+
+def _log_fields() -> dict[str, Any]:
+    """The chat this call belongs to, from the graph config (key 'user_id:thread_id')."""
+    try:
+        key = str(get_config()["configurable"].get("thread_id", ""))
+    except Exception:  # outside a graph run
+        return {}
+    user, sep, thread = key.partition(":")
+    return {"user_id": user, "thread_id": thread} if sep else {"thread_id": key}
+
+
+def _log_tool(
+    name: str, args: dict[str, Any], r: ToolResult, injected: list[str] | None = None, **more: Any
+) -> None:
+    """One INFO line per tool call. Arguments and a short summary only: no tokens, no profile."""
+    log.info(
+        "genie tool %s %s",
+        name,
+        "ok" if r.ok else r.error_code,
+        extra={
+            "fields": {
+                "event": "genie_tool",
+                **_log_fields(),
+                "tool": name,
+                "args": args,
+                "injected": injected or [],
+                "ok": r.ok,
+                "error_code": r.error_code,
+                "summary": _summary(name, r),
+                **more,
+            }
+        },
+    )
+
+
 def confirmation_payload(p: dict[str, Any], stage: str) -> dict[str, Any]:
     return {
         "stage": stage,
@@ -274,6 +359,7 @@ def node_extract_constraints(state: GenieState) -> dict[str, Any]:
     return {
         "constraints": merged.to_dict(),
         "tool_rounds": 0,
+        "turn": {},
         "prev_outcome": state.get("outcome"),
         "outcome": "replied",
     }
@@ -282,6 +368,8 @@ def node_extract_constraints(state: GenieState) -> dict[str, Any]:
 # A new request starts after these (or at the start of a thread); only then does triage look
 # for vagueness, so Genie never asks two questions in a row or questions a reply.
 _FRESH = frozenset({"placed", "declined", "refused"})
+# The previous turn showed a preview and waited for a yes.
+_AWAITING = frozenset({"awaiting_confirmation", "awaiting_high_value_confirmation"})
 
 
 def _last_user(state: GenieState) -> str:
@@ -293,6 +381,7 @@ def _last_user(state: GenieState) -> str:
 async def _traced_call(gateway: Gateway, name: str, args: dict[str, Any]) -> ToolResult:
     _emit("tool_call", {"name": name, "arguments": args, "blocked": False})
     r = await gateway.call(name, args)
+    _log_tool(name, args, r)
     _emit("tool_result", {"name": name, "ok": r.ok, "summary": _summary(name, r)})
     if r.ok and name in ("add_to_cart", "view_cart"):
         _emit("cart_updated", {"cart": r.body})
@@ -314,6 +403,17 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
         if classify_reply(text) == "yes":
             return Command(goto="add_usual")
         return Command(goto="agent", update={"offered_usual": None})
+    if prev in _AWAITING and is_vague_edit(text, ctx.vocabulary):
+        # "change" to a preview names nothing to change: ask, instead of letting the model
+        # guess (it used to add a dish). "make it two", "remove the naan" go to the model.
+        return Command(
+            goto=END,
+            update={
+                "messages": [_say(EDIT_QUESTION)],
+                "clarifications_asked": state.get("clarifications_asked", 0) + 1,
+                "outcome": "asked_question",
+            },
+        )
     if not (prev is None or prev in _FRESH):
         return Command(goto="agent")
     usual_asked = wants_usual(text)
@@ -394,9 +494,8 @@ async def node_add_usual(state: GenieState, runtime: Runtime[GenieContext]) -> C
 
 async def node_agent(state: GenieState, runtime: Runtime[GenieContext]) -> dict[str, Any]:
     ctx = runtime.context
-    tools_left = state.get("tool_rounds", 0) < ctx.max_tool_rounds
-    tools = await ctx.gateway.tool_schemas() if tools_left else None
-    messages = [system_message(state, tools_left), *state.get("messages", [])]
+    tools = await ctx.gateway.tool_schemas()
+    messages = [system_message(state), *state.get("messages", [])]
     reply = await ctx.llm.complete(messages, tools, on_token=lambda t: _emit("token", {"text": t}))
     _emit(
         "_usage",
@@ -407,12 +506,10 @@ async def node_agent(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
             "model": reply.model or ctx.llm.model,
         },
     )
-    # Out of tool rounds, the model was offered no tools; calls it makes anyway are dropped.
-    calls = reply.tool_calls if tools_left else []
+    calls = reply.tool_calls
     content = reply.content
-    if not calls and not content.strip():
-        content = "I could not finish that. Could you tell me a bit more about what you want?"
-        _emit("token", {"text": content})
+    if not calls and not content.strip():  # nothing to say: the stop node explains
+        return {"turn": {**(state.get("turn") or {}), "stop": "empty"}}
     msg: Message = {"role": "assistant", "content": content}
     if calls:
         msg["tool_calls"] = [tc.as_message_part() for tc in calls]
@@ -423,25 +520,54 @@ async def node_agent(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
     return update
 
 
-def route_after_agent(state: GenieState) -> Literal["tools", "__end__"]:
+def route_after_agent(state: GenieState) -> Literal["tools", "stop", "__end__"]:
+    if (state.get("turn") or {}).get("stop"):
+        return "stop"
     last = state["messages"][-1]
     return "tools" if last.get("tool_calls") else "__end__"
+
+
+def _call_key(name: str, args: dict[str, Any]) -> str:
+    return json.dumps([name, args], sort_keys=True, default=str)
+
+
+def _dish(args: dict[str, Any]) -> str:
+    return str(args.get("dish_id") or "").strip().upper()
+
+
+def guard_repeat_add(args: dict[str, Any], added: list[str]) -> dict[str, Any]:
+    """An add_to_cart in "add" mode for a dish this message already added becomes mode="set":
+    a model retrying the same add can no longer pile up copies of the dish."""
+    if _dish(args) in added and args.get("mode") in (None, "add"):
+        return {**args, "mode": "set"}
+    return args
 
 
 async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[str, Any]:
     ctx = runtime.context
     constraints = SessionConstraints.from_dict(state.get("constraints"))
+    turn = dict(state.get("turn") or {})
+    added: list[str] = list(turn.get("added") or [])
+    failed: dict[str, Any] = dict(turn.get("failed") or {})
+    codes: list[str] = list(turn.get("codes") or [])
+    stop: str | None = None
     out: list[Message] = []
     preview: dict[str, Any] | None = None
     preview_called = False
     for call in state["messages"][-1].get("tool_calls", []):
         name = call["function"]["name"]
+        if stop:  # the turn is over: answer the remaining calls without running them
+            body = {"error": {"code": "NOT_RUN", "message": "Not run: Genie stopped this turn."}}
+            out.append({"role": "tool", "tool_call_id": call["id"], "content": for_llm(body)})
+            continue
         try:
             args = json.loads(call["function"].get("arguments") or "{}")
             if not isinstance(args, dict):
                 raise ValueError
         except ValueError:
             args = None
+        injected: list[str] = []
+        repeated = False
         if name not in LLM_TOOLS:  # place_order, or anything invented: never executed
             result = ToolResult(
                 False,
@@ -464,32 +590,89 @@ async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
         else:
             raw = args
             args = inject(name, args, constraints)
-            added = sorted(k for k in args if args[k] != raw.get(k))
+            if name == "add_to_cart":
+                args = guard_repeat_add(args, added)
+            injected = sorted(k for k in args if args[k] != raw.get(k))
+            key = _call_key(name, args)
+            repeated = key in failed
             _emit(
                 "tool_call",
-                {"name": name, "arguments": args, "blocked": False, "injected": added},
+                {
+                    "name": name,
+                    "arguments": args,
+                    "blocked": False,
+                    "injected": injected,
+                    **({"repeated": True} if repeated else {}),
+                },
             )
-            result = await ctx.gateway.call(name, args)
+            if repeated:  # this exact call already failed in this message: don't run it again
+                result = ToolResult(False, failed[key])
+            else:
+                result = await ctx.gateway.call(name, args)
+                if not result.ok:
+                    failed[key] = result.body
+        _log_tool(name, args or {}, result, injected, repeated=repeated)
         _emit("tool_result", {"name": name, "ok": result.ok, "summary": _summary(name, result)})
         if result.ok and name in ("add_to_cart", "view_cart"):
             _emit("cart_updated", {"cart": result.body})
+        if result.ok and name == "add_to_cart" and args:
+            dish = _dish(args)
+            if dish and dish not in added and args.get("quantity", 1) != 0:
+                added.append(dish)
+        if not result.ok:
+            code = result.error_code or "ERROR"
+            if code not in GRAPH_ERROR_CODES:
+                turn["error"] = result.body.get("error") or {"code": code}
+                if repeated or code in codes:  # the same failure again: the model is looping
+                    stop = "loop"
+                codes.append(code)
+            elif repeated:
+                stop = "loop"
         if name == "preview_order":
             preview_called = True
             preview = result.body if result.ok else None
         out.append({"role": "tool", "tool_call_id": call["id"], "content": for_llm(result.body)})
-    update: dict[str, Any] = {"messages": out, "tool_rounds": state.get("tool_rounds", 0) + 1}
+    rounds = state.get("tool_rounds", 0) + 1
+    if not stop and rounds >= ctx.max_tool_rounds:
+        stop = "rounds"
+    if stop:
+        log.info(
+            "genie stopped: %s",
+            stop,
+            extra={"fields": {"event": "genie_stop", **_log_fields(), "reason": stop}},
+        )
+    turn.update(added=added, failed=failed, codes=codes, stop=stop)
+    update: dict[str, Any] = {"messages": out, "tool_rounds": rounds, "turn": turn}
     if preview_called:
         update["pending_preview"] = preview
         update["high_value_confirmed"] = False
     return update
 
 
-def route_after_tools(state: GenieState) -> Literal["present_preview", "agent"]:
+def route_after_tools(state: GenieState) -> Literal["present_preview", "stop", "agent"]:
     last_ai = next(m for m in reversed(state["messages"]) if m["role"] == "assistant")
     previewed = any(
         tc["function"]["name"] == "preview_order" for tc in last_ai.get("tool_calls", [])
     )
-    return "present_preview" if previewed and state.get("pending_preview") else "agent"
+    if previewed and state.get("pending_preview"):
+        return "present_preview"
+    return "stop" if (state.get("turn") or {}).get("stop") else "agent"
+
+
+async def node_stop(state: GenieState, runtime: Runtime[GenieContext]) -> dict[str, Any]:
+    """Out of tool rounds, looping, or no reply: say plainly why, from the real cart and the
+    last error, instead of a generic "tell me more"."""
+    ctx = runtime.context
+    cart = await ctx.gateway.call("view_cart", {})
+    _log_tool("view_cart", {}, cart)
+    if cart.ok:
+        _emit("cart_updated", {"cart": cart.body})
+    text = stop_text(
+        cart.body if cart.ok else None,
+        (state.get("turn") or {}).get("error"),
+        SessionConstraints.from_dict(state.get("constraints")),
+    )
+    return {"messages": [_say(text)], "outcome": "replied"}
 
 
 def node_present_preview(state: GenieState) -> dict[str, Any]:
@@ -497,6 +680,11 @@ def node_present_preview(state: GenieState) -> dict[str, Any]:
     msg = _say(preview_text(p))
     _emit("confirmation_required", confirmation_payload(p, "confirm"))
     return {"messages": [msg], "outcome": "awaiting_confirmation"}
+
+
+def _next_order(state: GenieState) -> dict[str, Any]:
+    """The chat's constraints without the last order's budget, time and spice."""
+    return SessionConstraints.from_dict(state.get("constraints")).for_next_order().to_dict()
 
 
 def _after_reply(state: GenieState, reply: str, next_on_yes: str) -> Command[Any]:
@@ -517,6 +705,7 @@ def _after_reply(state: GenieState, reply: str, next_on_yes: str) -> Command[Any
                 "clarifications_asked": 0,
                 "offered_usual": None,
                 "outcome": "declined",
+                "constraints": _next_order(state),
             },
         )
     # Anything else is a new request ("make it two", "something less spicy"): back to the model.
@@ -565,6 +754,7 @@ async def _place_with_handshake(gateway: Gateway, args: dict[str, Any]) -> ToolR
     while True:
         _emit("tool_call", {"name": "place_order", "arguments": args, "blocked": False})
         r = await gateway.call("place_order", args)
+        _log_tool("place_order", args, r)
         _emit(
             "tool_result",
             {"name": "place_order", "ok": r.ok, "summary": _summary("place_order", r)},
@@ -593,6 +783,7 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
             f"{o.get('total_display')}, arriving in about {o.get('eta_min')} min."
         )
         cart = await ctx.gateway.call("view_cart", {})
+        _log_tool("view_cart", {}, cart)
         if cart.ok:
             _emit("cart_updated", {"cart": cart.body})
         _emit("order_placed", {"order": o})
@@ -605,13 +796,16 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
                 "high_value_confirmed": False,
                 "clarifications_asked": 0,
                 "outcome": "placed",
+                "constraints": _next_order(state),
             },
         )
 
     code = r.error_code
     if code in RETRY_PREVIEW_CODES:
         constraints = SessionConstraints.from_dict(state.get("constraints"))
-        again = await ctx.gateway.call("preview_order", inject("preview_order", {}, constraints))
+        pv_args = inject("preview_order", {}, constraints)
+        again = await ctx.gateway.call("preview_order", pv_args)
+        _log_tool("preview_order", pv_args, again)
         if again.ok:
             msg = _say("Something changed since the preview, so here is the updated order.")
             return Command(
@@ -646,6 +840,7 @@ def build_graph(checkpointer: Any) -> Any:
     g.add_node("add_usual", node_add_usual, destinations=("present_preview", END))
     g.add_node("agent", node_agent)
     g.add_node("tools", node_tools)
+    g.add_node("stop", node_stop)
     g.add_node("present_preview", node_present_preview)
     g.add_node(
         "confirm_gate",
@@ -663,4 +858,5 @@ def build_graph(checkpointer: Any) -> Any:
     g.add_conditional_edges("tools", route_after_tools)
     g.add_edge("present_preview", "confirm_gate")
     g.add_edge("present_high_value", "high_value_gate")
+    g.add_edge("stop", END)
     return g.compile(checkpointer=checkpointer)

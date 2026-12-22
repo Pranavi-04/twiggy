@@ -293,13 +293,22 @@ async def add_to_cart(
     ] = "add",
     replace_cart: Annotated[
         bool,
-        Field(description="Empty a cart holding another restaurant's dishes first. Ask first."),
+        Field(
+            description="Only for a dish from ANOTHER restaurant: empty the cart first. It never "
+            "removes dishes from the same restaurant. Ask the user first."
+        ),
     ] = False,
     exclude_allergens: Allergens = [],  # noqa: B006
     diet: DietArg = None,
 ) -> Annotated[CallToolResult, CartOut]:
     """Add a dish to the cart, change its quantity (mode=set, e.g. "make it two"), or remove it
     (mode=set, quantity=0). Returns the whole cart.
+
+    mode=add (the default) adds to what is already there: calling it twice for the same dish
+    gives two. replace_cart=true only empties a cart that holds ANOTHER restaurant's dishes; it
+    does not remove or swap dishes from the same restaurant. To change a dish's quantity use
+    mode=set; to remove a dish use mode=set, quantity=0; to swap one dish for another from the
+    same restaurant, set the old dish to 0 and add the new one.
 
     Refuses, and adds nothing, when the dish contains one of the user's allergens
     (ALLERGEN_CONFLICT) or breaks their diet (DIET_CONFLICT); the hint lists safe dishes from

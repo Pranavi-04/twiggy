@@ -3,6 +3,9 @@
 A message is vague when it names no dish, cuisine, restaurant, diet, spice level or meal
 ("something nice", "make it two", "hello"). "The usual" and "like last time" are their own
 case: Genie offers the user's top usual instead of a generic question.
+
+A reply to a preview such as "change" or "something else" is a vague edit: it asks for a change
+but names nothing to change, so Genie asks what to change instead of guessing.
 """
 
 import re
@@ -41,3 +44,31 @@ def is_vague(text: str, vocabulary: frozenset[str]) -> bool:
         return False
     words = re.findall(r"[a-z]+", text.lower())
     return not any(_stem(w) in FOOD_LEXICON for w in words)
+
+
+# A vague edit asks for a change ("change", "something else", "different") and says nothing
+# else: no dish, no number, no restaurant. "make it two", "remove the naan", "add a coke" and
+# "change the restaurant" all name something, so they go to the model.
+_EDIT_WORDS = frozenset(
+    {"change", "changes", "edit", "modify", "else", "different", "another", "other", "instead"}
+)
+_EDIT_FILLER = frozenset(
+    {
+        "i", "want", "wanna", "would", "like", "to", "can", "could", "you", "we", "please",
+        "pls", "plz", "it", "this", "that", "the", "order", "something", "some", "a", "an",
+        "let", "lets", "let's", "me", "my", "one", "no", "not", "nah", "hmm", "ok", "okay",
+        "actually", "just", "do", "make", "try", "thing", "something's", "bit", "little",
+    }
+)  # fmt: skip
+
+
+def is_vague_edit(text: str, vocabulary: frozenset[str]) -> bool:
+    """True for "change", "change it", "something else", "different": a change, nothing named."""
+    if re.search(r"\d", text):  # "change it to 2" names a quantity
+        return False
+    words = re.findall(r"[a-z']+", text.lower())
+    if not words or len(words) > 8 or not any(w in _EDIT_WORDS for w in words):
+        return False
+    if not all(w in _EDIT_WORDS or w in _EDIT_FILLER for w in words):
+        return False
+    return is_vague(text, vocabulary)

@@ -116,7 +116,9 @@ def simplify_schema(schema: Any) -> Any:
 
 
 def inject(name: str, args: dict[str, Any], c: SessionConstraints) -> dict[str, Any]:
-    """Add the chat's constraints to a tool call the model wrote. Only ever tightens."""
+    """Add the chat's constraints to a tool call the model wrote. Diet and allergens only ever
+    tighten. The order total is the limit the user last stated: a model that remembers an
+    older "under 500" cannot hold a newer "under 1k" to it."""
     args = dict(args)
     if name in ("search_restaurants", "get_menu", "add_to_cart"):
         stated = args.get("exclude_allergens") or []
@@ -138,8 +140,7 @@ def inject(name: str, args: dict[str, Any], c: SessionConstraints) -> dict[str, 
         if c.max_total and not args.get("max_price"):
             args["max_price"] = c.max_total  # one dish can never cost more than the whole order
     if name == "preview_order" and c.max_total:
-        given = args.get("max_total")
-        args["max_total"] = min(float(given), c.max_total) if given else c.max_total
+        args["max_total"] = c.max_total
     return args
 
 

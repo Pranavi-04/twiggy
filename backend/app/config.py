@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     genie_max_tool_rounds: int = 8  # model -> tools round trips per user message
     genie_llm_timeout_seconds: float = 60.0
+    # Sampling temperature. Gemini 3 models loop and reason worse below 1.0 (LiteLLM warns and
+    # Google recommends the default 1.0), so they get their own setting.
+    genie_temperature: float = 0.0
+    genie_gemini3_temperature: float = 1.0
     # "postgres" keeps chats across restarts; "memory" for local runs without psycopg.
     genie_checkpointer: Literal["postgres", "memory"] = "postgres"
     # USD per million tokens (prompt, completion), for the agent_runs cost column.

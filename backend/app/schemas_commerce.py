@@ -100,7 +100,11 @@ class CartAddIn(BaseModel):
     mode: Literal["add", "set"] = Field(
         "add", description="add: increase by quantity. set: make it exactly quantity (0 removes)"
     )
-    replace_cart: bool = Field(False, description="Empty a cart from another restaurant first")
+    replace_cart: bool = Field(
+        False,
+        description="Only when the dish is from ANOTHER restaurant: empty the cart first. "
+        "Never removes dishes from the same restaurant (use mode=set, quantity=0 for that).",
+    )
     exclude_allergens: AllergenWords = Field(
         default=[], description="Allergens stated in chat, added to the profile's for this call"
     )

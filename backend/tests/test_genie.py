@@ -81,6 +81,10 @@ def named(events: Events, name: str) -> list[dict[str, Any]]:
     return [d for e, d in events if e == name]
 
 
+def text_of(events: Events) -> str:
+    return "".join(x["text"] for x in named(events, "token")).strip()
+
+
 def done(events: Events) -> dict[str, Any]:
     assert events[-1][0] == "done", events[-1]
     return events[-1][1]
@@ -383,7 +387,13 @@ async def test_tool_rounds_are_capped(client: AsyncClient, seeded: AsyncEngine) 
     events = await run(genie, u, "t", "biryani, and loop forever")
     rounds = get_settings().genie_max_tool_rounds
     assert len(named(events, "tool_call")) == rounds
-    assert llm.calls[-1][1] is None, "the last call gets no tools and must answer"
+    # Out of rounds, Genie stops without another model call and says why, from the real cart
+    # (it used to ask the model once more without tools, which could answer nothing at all).
+    assert len(llm.calls) == rounds
+    assert text_of(events) == (
+        "I couldn't finish that in one go, and your cart is empty. "
+        "Tell me a dish or a restaurant to start with."
+    )
 
 
 async def test_cart_changed_after_preview_is_previewed_again(
@@ -406,6 +416,211 @@ async def test_cart_changed_after_preview_is_previewed_again(
     assert named(again, "confirmation_required")[0]["items"][0]["quantity"] == 3
     assert done(again)["outcome"] == "awaiting_confirmation"
     assert done(await run(genie, u, "t", "yes"))["outcome"] == "placed"
+
+
+# --- Regression: a live chat (Pune, veg, budget ₹2,000) --------------------------------------
+# "change" made the model add a dish; "under 500" from the first order stuck to the next one;
+# "inder 1k" was not read as a budget; and add_to_cart with replace_cart=true (which only empties
+# another restaurant's cart) was retried until the cart held six Kadai Paneers.
+
+CHOLE, KADAI, RASMALAI, GULAB = (
+    "D0411",
+    "D0412",
+    "D0552",
+    "D0557",
+)  # Masala Kitchen 17, Chaat Point 23
+
+
+async def pune_user(client: AsyncClient) -> User:
+    return await make_user(client, diet="veg", city="Pune", budget=2000)
+
+
+async def cart_of(client: AsyncClient, u: User) -> dict[str, int]:
+    cart = (await client.get("/api/cart", headers=u.headers)).json()
+    return {it["dish_id"]: it["quantity"] for it in cart["items"]}
+
+
+async def test_live_chat_replay(client: AsyncClient, seeded: AsyncEngine) -> None:
+    u = await pune_user(client)
+    llm = ScriptedLLM([])
+    genie = Genie(llm, InMemorySaver())
+
+    # 1. A sweet dish under 500.
+    llm.steps = [
+        tool("search_restaurants", query="sweet"),
+        tool("add_to_cart", dish_id=RASMALAI, quantity=1),
+        tool("preview_order"),
+    ]
+    t1 = await run(genie, u, "t", "want something sweet under 500")
+    assert named(t1, "tool_call")[-1]["arguments"]["max_total"] == 500
+    assert done(t1)["outcome"] == "awaiting_confirmation"
+
+    # 2. "change" names nothing: one question, no model call, no cart tool.
+    calls_before = len(llm.calls)
+    t2 = await run(genie, u, "t", "change")
+    assert text_of(t2) == "What would you like to change: a dish, the quantity, or the restaurant?"
+    assert len(llm.calls) == calls_before and not named(t2, "tool_call")
+    assert done(t2)["outcome"] == "asked_question"
+    assert await cart_of(client, u) == {RASMALAI: 1}
+
+    # 3. The answer goes to the model; then yes places the order.
+    llm.steps = [tool("add_to_cart", dish_id=GULAB, quantity=1), tool("preview_order")]
+    t3 = await run(genie, u, "t", "add a gulab jamun")
+    assert done(t3)["outcome"] == "awaiting_confirmation"
+    assert done(await run(genie, u, "t", "yes"))["outcome"] == "placed"
+
+    # 4. "inder 1k" is a ₹1,000 budget, and the first order's ₹500 no longer applies.
+    llm.steps = [
+        tool("search_restaurants", query="spicy"),
+        tool("add_to_cart", dish_id=CHOLE, quantity=1, replace_cart=True),
+        tool("preview_order", max_total=500),  # the model remembers the old budget
+    ]
+    t4 = await run(genie, u, "t", "want something spicy inder 1k")
+    search, _, preview = named(t4, "tool_call")
+    assert (search["arguments"]["max_price"], search["arguments"]["spice_min"]) == (1000, 3)
+    assert preview["arguments"]["max_total"] == 1000 and "max_total" in preview["injected"]
+    assert done(t4)["outcome"] == "awaiting_confirmation"
+
+    # 5. "add to cart" goes to the model, which previews again.
+    llm.steps = [tool("preview_order", max_total=500)]
+    t5 = await run(genie, u, "t", "add to cart")
+    assert done(t5)["outcome"] == "awaiting_confirmation"
+
+    # 6. Kadai Paneer joins the cart once, and ₹514 is within the ₹1,000 just stated.
+    #    The script repeats the live model's retries; none of them is needed any more.
+    llm.steps = [
+        tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True),
+        tool("preview_order", max_total=500),
+        *[tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True) for _ in range(5)],
+    ]
+    t6 = await run(genie, u, "t", "order kadai paneer from masala kitchen")
+    assert done(t6)["outcome"] == "awaiting_confirmation"
+    confirm = named(t6, "confirmation_required")[-1]
+    assert {it["dish_id"]: it["quantity"] for it in confirm["items"]} == {CHOLE: 1, KADAI: 1}
+    assert await cart_of(client, u) == {CHOLE: 1, KADAI: 1}
+    assert len(await orders_of(seeded, u)) == 1
+
+
+async def test_a_looping_model_is_stopped_with_the_real_reason(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    """Turn 8 of the live chat, with the ₹500 limit really in force: the retried adds can no
+    longer pile up copies, and the second identical failing preview stops the turn with a
+    reply built from the cart and the error."""
+    u = await pune_user(client)
+    llm = ScriptedLLM(
+        [tool("add_to_cart", dish_id=CHOLE, quantity=1, replace_cart=True), tool("preview_order")]
+    )
+    genie = Genie(llm, InMemorySaver())
+    await run(genie, u, "t", "something spicy under 500")
+
+    retry = tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True)
+    llm.steps = [
+        retry,
+        tool("preview_order", max_total=500),
+        tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True),
+        tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True),
+        tool("preview_order", max_total=500),
+        *[tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True) for _ in range(5)],
+    ]
+    events = await run(genie, u, "t", "order kadai paneer from masala kitchen")
+
+    calls = named(events, "tool_call")
+    assert [c["name"] for c in calls] == [
+        "add_to_cart",
+        "preview_order",
+        "add_to_cart",
+        "add_to_cart",
+        "preview_order",
+    ]
+    assert "mode" not in calls[0]["injected"]
+    assert [c["arguments"].get("mode") for c in calls if c["name"] == "add_to_cart"] == [
+        None,
+        "set",
+        "set",
+    ]
+    assert all("mode" in c["injected"] for c in calls[2:4])
+    assert calls[4].get("repeated") is True, "the repeated failing preview is not run again"
+    assert len(llm.calls) == 2 + 5, "the model is not called after the loop is seen"
+    assert await cart_of(client, u) == {CHOLE: 1, KADAI: 1}
+    cart = (await client.get("/api/cart", headers=u.headers)).json()
+    assert text_of(events) == (
+        "I couldn't finish: your cart has 1 × Chole Bhature (Special) + 1 × Kadai Paneer "
+        f"(Special) = {cart['total_display']}, above your limit of ₹500. "
+        "Remove a dish, or tell me a higher limit."
+    )
+    assert done(events)["outcome"] == "replied"
+
+
+async def test_the_same_error_twice_stops_the_turn(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    """Two different calls failing with the same code (here: non-veg dishes for a veg user)."""
+    u = await pune_user(client)
+    llm = ScriptedLLM(
+        [tool("add_to_cart", dish_id="D0413"), tool("add_to_cart", dish_id="D0409"), say("x")]
+    )
+    events = await run(Genie(llm, InMemorySaver()), u, "t", "rogan josh from masala kitchen")
+    assert len(llm.calls) == 2
+    text = text_of(events)
+    assert text.startswith("I couldn't finish: ") and "Tell me what you'd like to change." in text
+    assert "bit more" not in text
+
+
+async def test_an_empty_model_reply_gets_a_real_answer(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await pune_user(client)
+    llm = ScriptedLLM([tool("add_to_cart", dish_id=CHOLE), say("")])
+    events = await run(Genie(llm, InMemorySaver()), u, "t", "chole bhature from masala kitchen")
+    assert text_of(events).startswith("I couldn't finish that in one go. Your cart has 1 × Chole")
+
+
+async def test_specific_edits_to_a_preview_still_go_to_the_model(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await pune_user(client)
+    llm = ScriptedLLM([tool("add_to_cart", dish_id=CHOLE), tool("preview_order")])
+    genie = Genie(llm, InMemorySaver())
+    await run(genie, u, "t", "chole bhature from masala kitchen")
+    llm.steps = [tool("add_to_cart", dish_id=CHOLE, quantity=2, mode="set"), tool("preview_order")]
+    again = await run(genie, u, "t", "make it two")
+    assert named(again, "confirmation_required")[0]["items"][0]["quantity"] == 2
+
+
+async def test_declining_a_preview_drops_its_budget(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await pune_user(client)
+    llm = ScriptedLLM([tool("add_to_cart", dish_id=CHOLE), tool("preview_order")])
+    genie = Genie(llm, InMemorySaver())
+    first_turn = await run(genie, u, "t", "chole bhature under 400, no peanuts")
+    assert named(first_turn, "tool_call")[-1]["arguments"]["max_total"] == 400
+    assert done(await run(genie, u, "t", "no"))["outcome"] == "declined"
+    llm.steps = [tool("search_restaurants", query="paneer"), say("Here are some.")]
+    later = await run(genie, u, "t", "show me paneer dishes")
+    args = named(later, "tool_call")[0]["arguments"]
+    assert "max_price" not in args, "the declined order's budget is gone"
+    assert args["exclude_allergens"] == ["peanut"], "allergens last for the whole chat"
+
+
+async def test_tool_calls_are_logged(
+    client: AsyncClient, seeded: AsyncEngine, caplog: pytest.LogCaptureFixture
+) -> None:
+    u = await pune_user(client)
+    llm = ScriptedLLM([tool("preview_order", max_total=100), say("Your cart is empty.")])
+    with caplog.at_level("INFO", logger="twiggy.genie"):
+        await run(Genie(llm, InMemorySaver()), u, "chat-1", "chole bhature under 300")
+    (rec,) = [r for r in caplog.records if r.name == "twiggy.genie"]
+    fields = rec.fields  # type: ignore[attr-defined]
+    assert fields["thread_id"] == "chat-1" and fields["user_id"] == u.user_id
+    assert (fields["tool"], fields["args"], fields["injected"]) == (
+        "preview_order",
+        {"max_total": 300},
+        ["max_total"],
+    )
+    assert fields["ok"] is False and fields["error_code"] and fields["summary"]
+    assert u.token not in json.dumps(fields)
 
 
 # --- Threads and the HTTP API ---------------------------------------------------------------

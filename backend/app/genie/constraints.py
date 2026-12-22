@@ -1,8 +1,16 @@
 """Deterministic constraints from what the user types: diet, allergens, budget, time, spice.
 
 These never come from the LLM. They are read from each new message with plain patterns, merged
-into the chat's session constraints (which only ever tighten), and injected into every tool
-call, so a model that forgets "no peanuts" cannot drop it.
+into the chat's session constraints, and injected into every tool call, so a model that forgets
+"no peanuts" cannot drop it.
+
+Two lifetimes:
+- Who the user is (diet, allergens, other exclusions) only ever tightens and lasts for the
+  whole chat: "no peanuts" is never forgotten.
+- What this order should be (budget, delivery time, spice) belongs to one order. A newly
+  stated value replaces the old one (the latest wins: "under 500" then "under 1k" means 1k),
+  and all of them are cleared once an order is placed or the user declines a preview, so the
+  next order starts without the last one's limits.
 """
 
 import re
@@ -25,16 +33,23 @@ class SessionConstraints:
     spice_max: int | None = None
 
     def merge(self, other: "SessionConstraints") -> "SessionConstraints":
-        """Combine two sets of constraints. The result is never looser than either."""
+        """Add what a newer message states. Diet and exclusions only tighten; a per-order
+        limit the newer message states replaces the older one (spice as one pair, so "mild"
+        after "spicy" is mild, not both)."""
+        spice_stated = other.spice_min is not None or other.spice_max is not None
         return SessionConstraints(
             diet=stricter_diet(self.diet, other.diet),
             allergens=self.allergens | other.allergens,
             custom=self.custom | other.custom,
-            max_total=_min(self.max_total, other.max_total),
-            max_eta_min=_min(self.max_eta_min, other.max_eta_min),
-            spice_min=_max(self.spice_min, other.spice_min),
-            spice_max=_min(self.spice_max, other.spice_max),
+            max_total=_latest(self.max_total, other.max_total),
+            max_eta_min=_latest(self.max_eta_min, other.max_eta_min),
+            spice_min=other.spice_min if spice_stated else self.spice_min,
+            spice_max=other.spice_max if spice_stated else self.spice_max,
         )
+
+    def for_next_order(self) -> "SessionConstraints":
+        """Drop the per-order limits (after an order is placed or a preview declined)."""
+        return replace(self, max_total=None, max_eta_min=None, spice_min=None, spice_max=None)
 
     @property
     def empty(self) -> bool:
@@ -93,8 +108,8 @@ def _min(a: int | None, b: int | None) -> int | None:
     return b if a is None else a if b is None else min(a, b)
 
 
-def _max(a: int | None, b: int | None) -> int | None:
-    return b if a is None else a if b is None else max(a, b)
+def _latest(old: int | None, new: int | None) -> int | None:
+    return old if new is None else new
 
 
 # --- Patterns -------------------------------------------------------------------------------
@@ -126,13 +141,26 @@ _NOT_ALLERGENS = frozenset(
     {"i", "a", "an", "the", "am", "have", "my", "to", "and", "or", "food", "any", "anything"}
 )
 
-_MONEY = r"(?:rs\.?|inr|₹)?\s*(\d{2,6})(?:\s*(?:rs|rupees|inr|/-))?"
+# An amount: "1k", "1.5k", "2 K", "1,000", "1,00,000" or plain "500". A lone digit ("under 5")
+# is not a budget unless it carries a k.
+_K_AMOUNT = r"\d{1,4}(?:\.\d{1,2})?\s?k\b"
+_AMOUNT = rf"(?:{_K_AMOUNT}|\d{{1,3}}(?:,\d{{2,3}})+|\d{{2,6}})"
+_MONEY = rf"(?:rs\.?|inr|₹)?\s*({_AMOUNT})(?:\s*(?:rs\.?|rupees|inr|/-))?"
+# Trigger words, with the typos seen in real chats ("inder 1k", "bellow 300").
+_UNDER = (
+    r"under|undr|unde|inder|unda|below|bellow|belo|less than|lesser than|within|withn|"
+    r"max(?:imum)?|up ?to|not more than|budget(?: of| is)?"
+)
 _BUDGET = re.compile(
-    rf"\b(?:under|below|less than|within|max(?:imum)?|up ?to|not more than|budget(?: of| is)?)"
-    rf"\s*{_MONEY}(?!\s*(?:min|mins|minutes|hrs?|hours?)\b)",
+    rf"\b(?:{_UNDER})\s*{_MONEY}(?!\s*(?:min|mins|minutes|hrs?|hours?)\b)",
     re.I,
 )
-_BUDGET_SUFFIX = re.compile(r"(?:₹|rs\.?\s*)(\d{2,6})\s*(?:budget|max)\b", re.I)
+# "₹500 budget", "1k max", "800/- max": an amount marked as money, then budget/max.
+_BUDGET_SUFFIX = re.compile(
+    rf"(?:(?:₹|rs\.?\s*)({_AMOUNT})|({_K_AMOUNT})|({_AMOUNT})\s*(?:/-|rs\b\.?|rupees))"
+    rf"\s*(?:budget|max)\b",
+    re.I,
+)
 _ETA = re.compile(r"\b(?:in|within|under|by|less than)\s+(\d{1,3})\s*(?:min|mins|minutes)\b", re.I)
 _HALF_HOUR = re.compile(r"\b(?:in|within|under)\s+(?:half an hour|30 ?min)\b", re.I)
 _HOUR = re.compile(r"\b(?:in|within|under)\s+(?:an|one|1) hour\b", re.I)
@@ -162,6 +190,14 @@ def _allergen_words(phrase: str) -> tuple[set[str], set[str]]:
     return known, custom
 
 
+def _rupees(amount: str) -> int:
+    """'1.5k' -> 1500, '1,000' -> 1000, '500' -> 500."""
+    a = amount.lower().replace(",", "").replace(" ", "")
+    if a.endswith("k"):
+        return round(float(a[:-1]) * 1000)
+    return int(a)
+
+
 def extract_constraints(text: str) -> SessionConstraints:
     """Constraints stated in one user message. Unrelated text yields empty constraints."""
     diet: str | None = None
@@ -186,11 +222,11 @@ def extract_constraints(text: str) -> SessionConstraints:
     if _VEGAN.search(text):
         known |= {"dairy", "egg"}
 
-    max_total: int | None = None
+    max_total: int | None = None  # two amounts in one message: the lower one
     for m in _BUDGET.finditer(text):
-        max_total = _min(max_total, int(m.group(1)))
+        max_total = _min(max_total, _rupees(m.group(1)))
     for m in _BUDGET_SUFFIX.finditer(text):
-        max_total = _min(max_total, int(m.group(1)))
+        max_total = _min(max_total, _rupees(m.group(1) or m.group(2) or m.group(3)))
 
     eta: int | None = None
     for m in _ETA.finditer(text):

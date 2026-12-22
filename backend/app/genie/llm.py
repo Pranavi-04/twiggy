@@ -98,6 +98,12 @@ class LiteLLMClient:
             return self.settings.gemini_api_key
         return None  # LiteLLM reads the provider's own env var
 
+    def temperature(self, model: str) -> float:
+        """Gemini 3 models get their own temperature (1.0); any other model the general one."""
+        if is_gemini3(model):
+            return self.settings.genie_gemini3_temperature
+        return self.settings.genie_temperature
+
     async def complete(
         self, messages: list[Message], tools: list[dict[str, Any]] | None, on_token: OnToken
     ) -> LLMReply:
@@ -150,7 +156,7 @@ class LiteLLMClient:
             model=model,
             messages=messages,
             tools=tools or None,
-            temperature=0,
+            temperature=self.temperature(model),
             stream=True,
             stream_options={"include_usage": True},
             timeout=self.settings.genie_llm_timeout_seconds,
@@ -196,6 +202,11 @@ class LiteLLMClient:
             cost_usd=cost,
             model=model,
         )
+
+
+def is_gemini3(model: str) -> bool:
+    """'gemini/gemini-3.1-flash-lite', 'vertex_ai/gemini-3-pro', 'gemini-3.5-flash-lite'."""
+    return model.rsplit("/", 1)[-1].lower().startswith("gemini-3")
 
 
 _RETRY_DELAY = re.compile(r"retryDelay\W+(\d+(?:\.\d+)?)s")

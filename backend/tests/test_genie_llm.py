@@ -148,3 +148,32 @@ def test_gemini_key_is_passed_only_to_gemini() -> None:
     c = LiteLLMClient(settings=settings)
     assert c._api_key("gemini/x") == "k"
     assert c._api_key("groq/y") is None
+
+
+@pytest.mark.parametrize(
+    ("model", "temperature"),
+    [
+        ("gemini/gemini-3.1-flash-lite", 1.0),
+        ("gemini/gemini-3.5-flash-lite", 1.0),
+        ("vertex_ai/gemini-3-pro", 1.0),
+        ("gemini/gemini-2.5-flash", 0.0),
+        ("groq/llama-3.3-70b-versatile", 0.0),
+    ],
+)
+async def test_gemini_3_runs_at_temperature_one(
+    model: str, temperature: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gemini 3 below 1.0 can loop (LiteLLM warns about it); other models keep their setting."""
+    import litellm
+
+    seen: dict[str, Any] = {}
+
+    async def fake(**kwargs: Any) -> Any:
+        seen.update(kwargs)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    c = LiteLLMClient(settings=get_settings().model_copy(update={"genie_temperature": 0.0}))
+    with pytest.raises(RuntimeError):
+        await c._complete_once(model, [], None, lambda _: None)
+    assert seen["temperature"] == temperature
