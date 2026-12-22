@@ -2,13 +2,16 @@
 
 A message is vague when it names no dish, cuisine, restaurant, diet, spice level or meal
 ("something nice", "make it two", "hello"). "The usual" and "like last time" are their own
-case: Genie offers the user's top usual instead of a generic question.
+case: Genie offers up to 3 past orders to repeat instead of a generic question, and
+pick_option reads which one the reply chose.
 
 A reply to a preview such as "change" or "something else" is a vague edit: it asks for a change
 but names nothing to change, so Genie asks what to change instead of guessing.
 """
 
 import re
+from collections.abc import Sequence
+from typing import Any, Literal
 
 from app.genie.constraints import extract_constraints
 from app.services.catalog import _stem, tokens
@@ -149,3 +152,68 @@ def starts_new_order(text: str) -> bool:
         return False
     edit = re.search(r"\binstead of\b", text, re.I) or wants_to_add(text) or edits_cart(text)
     return not edit
+
+
+# --- Picking one of the past orders Genie offered ("Want to repeat a past order?") ----------
+
+_ORDINALS = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "1st": 1, "2nd": 2, "3rd": 3, "4th": 4, "5th": 5,
+}  # fmt: skip
+# Words that may surround a pick ("go with 2", "the second one please", "no. 3").
+_PICK_FILLER = frozenset(
+    {
+        "the", "one", "option", "number", "no", "num", "nr", "please", "pls", "plz", "go",
+        "with", "i", "i'll", "ill", "take", "lets", "let's", "let", "us", "pick", "choose",
+        "want", "that", "order", "repeat", "yes", "ok", "okay", "sure", "yeah", "yep", "just",
+        "from", "me", "give", "get", "do", "is", "it", "will", "have", "id", "i'd", "like",
+        "a", "fine", "thanks", "again",
+    }
+)  # fmt: skip
+_PICK_YES = frozenset(
+    {
+        "yes", "y", "yeah", "yep", "yup", "ok", "okay", "sure", "haan", "han", "ha", "haa",
+        "yes please", "ok please", "okay please", "sure please", "go ahead", "do it",
+        "that one", "yes that one", "yes repeat it", "repeat it", "yes please repeat it",
+    }
+)  # fmt: skip
+_NAME_GENERIC = frozenset({"the", "and", "of", "restaurant", "cafe", "kitchen", "house"})
+
+
+def _pick_words(text: str) -> list[str]:
+    return re.findall(r"\d+(?:st|nd|rd|th)?|[a-z']+", text.lower())
+
+
+def pick_option(text: str, options: Sequence[dict[str, Any]]) -> int | Literal["ask"] | None:
+    """Which offered past order the reply picks: its number (1-based), "ask" when the reply
+    picks one but not which (a bare "yes" with several shown, a number out of range), or None
+    when it is something else (a new request for the model).
+
+    "2", "#2", "no. 2", "option 2", "second", "2nd", "the second one", "go with 2" and
+    "2 please" pick by number; "chaat point" picks the one option whose restaurant name holds
+    every word of the reply (besides filler)."""
+    n = len(options)
+    words = _pick_words(text)
+    if not words or len(words) > 8:
+        return None
+    # A restaurant name: every non-filler word belongs to exactly one option's name.
+    rest = [w for w in words if w not in _PICK_FILLER]
+    if rest and any(w.isalpha() for w in rest):
+        hits = [
+            i
+            for i, o in enumerate(options, 1)
+            if set(rest) <= set(_pick_words(str(o.get("restaurant_name", ""))))
+            and any(w.isalpha() and w not in _NAME_GENERIC for w in rest)
+        ]
+        if len(hits) == 1:
+            return hits[0]
+    # A number or ordinal, alone or with filler words.
+    picks = [
+        _ORDINALS[w] if w in _ORDINALS else int(w) for w in words if w in _ORDINALS or w.isdigit()
+    ]
+    others = [w for w in words if not (w in _ORDINALS or w.isdigit())]
+    if len(picks) == 1 and all(w in _PICK_FILLER for w in others):
+        return picks[0] if 1 <= picks[0] <= n else "ask"
+    if " ".join(words) in _PICK_YES:
+        return 1 if n == 1 else "ask"
+    return None

@@ -40,6 +40,7 @@ from app.schemas_commerce import (
     SearchParams,
     SearchResult,
     UsualsOut,
+    UsualsParams,
 )
 from app.services import accounts, cart, catalog, orders, usuals
 from app.services.context import UserContext, load_context
@@ -62,7 +63,7 @@ Rules the server enforces (you cannot turn them off, so do not try):
 
 How to order:
 1. If the request is too vague to pick food ("something nice"), ask one short question first.
-   For "the usual" or "like last time", call get_order_history and offer the top usual.
+   For "the usual" or "like last time", call get_order_history and offer its usuals.
 2. search_restaurants, then get_menu if needed, then add_to_cart. If the user gave a budget
    ("under 300"), keep the cart within it.
 3. preview_order (pass max_total when the user gave a budget, and the chat's diet /
@@ -447,20 +448,37 @@ async def track_order(
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def get_order_history() -> Annotated[CallToolResult, UsualsOut]:
+async def get_order_history(
+    diet: DietArg = None,
+    exclude_allergens: Allergens = [],  # noqa: B006
+    orderable_only: Annotated[
+        bool, Field(description="Leave out usuals that cannot be ordered right now.")
+    ] = False,
+) -> Annotated[CallToolResult, UsualsOut]:
     """The user's usuals: up to 3 repeat orders (same restaurant and dishes) from their
-    delivered orders, most ordered first, with times_ordered and last_ordered.
+    delivered orders, most ordered first (ties: most recent first), with times_ordered and
+    last_ordered.
 
     Use it when the user asks for "the usual" or "like last time", or gives no dish or
-    cuisine: offer the top usual as your one question. Usuals with a dish that now breaks
-    the profile's diet or allergens are left out (hidden_unsafe counts them); the profile
-    always wins over history. Nothing is added to the cart: to order a usual, add its dishes
-    with add_to_cart and preview as usual. orderable_now=false means the restaurant is
-    closed or a dish is unavailable today.
+    cuisine: offer these as your one question. Usuals with a dish that now breaks the
+    profile's diet or allergens, or the diet / exclude_allergens stated in chat, are left out
+    (hidden_unsafe counts them); the profile always wins over history. Nothing is added to the
+    cart: to order a usual, add its dishes with add_to_cart and preview as usual.
+    orderable_now=false means the restaurant is closed or a dish is unavailable today;
+    orderable_only=true leaves those out.
     """
 
     async def op(session: AsyncSession, ctx: UserContext) -> BaseModel:
-        return await usuals.usuals(session, ctx)
+        p = UsualsParams(
+            diet=diet, exclude_allergens=exclude_allergens, orderable_only=orderable_only
+        )
+        return await usuals.usuals(
+            session,
+            ctx,
+            diet=p.diet,
+            exclude_allergens=p.exclude_allergens,
+            orderable_only=p.orderable_only,
+        )
 
     return await _run(op)
 

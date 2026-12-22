@@ -1,5 +1,5 @@
 import { useEffect, useRef, type FormEvent, type RefObject } from "react";
-import type { ChatMessage, Confirmation, TraceItem } from "../types";
+import type { ChatMessage, Confirmation, RepeatOption, TraceItem } from "../types";
 import { ConfirmCard } from "./CartPanel";
 import { OrderStatusCards } from "./OrderStatusCards";
 import { Button, Chip } from "./ui";
@@ -66,18 +66,58 @@ function Trace({ trace }: { trace: TraceItem[] }) {
   );
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "2026-12-22" -> "22 Dec", as in Genie's text. */
+function shortDate(iso: string): string {
+  const [, m, d] = iso.slice(0, 10).split("-").map(Number);
+  return m >= 1 && m <= 12 && d ? `${d} ${MONTHS[m - 1]}` : iso;
+}
+
+function RepeatCards({ options, disabled, onPick }: { options: RepeatOption[]; disabled: boolean; onPick: (n: number) => void }) {
+  return (
+    <ul className="space-y-2" data-testid="repeat-options" aria-label="Past orders to repeat">
+      {options.slice(0, 3).map((o) => (
+        <li key={o.index} className="flex items-start justify-between gap-3 rounded-xl bg-brand-50 p-3 ring-1 ring-brand-100">
+          <div className="min-w-0 space-y-1">
+            <p className="text-sm font-semibold text-stone-900">
+              {o.index}. {o.restaurant_name}
+            </p>
+            <p className="text-xs text-stone-600">{o.dishes.map((d) => `${d.quantity} × ${d.name}`).join(", ")}</p>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
+              <span className="font-medium text-stone-800 tabular-nums">₹{o.total}</span>
+              <Chip>
+                {o.times_ordered === 1 ? "ordered once" : `ordered ${o.times_ordered} times`} ·{" "}
+                {o.times_ordered === 1 ? "" : "last "}
+                {shortDate(o.last_ordered)}
+              </Chip>
+            </div>
+          </div>
+          <Button variant="secondary" className="shrink-0" disabled={disabled} onClick={() => onPick(o.index)} data-testid={`repeat-${o.index}`}>
+            Repeat
+          </Button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function Bubble({
   m,
   pending,
   busy,
+  isLast,
   onConfirm,
   onChange,
+  onSend,
 }: {
   m: ChatMessage;
   pending: Confirmation | null;
   busy: boolean;
+  isLast: boolean;
   onConfirm: () => void;
   onChange: () => void;
+  onSend: (text: string) => void;
 }) {
   if (m.role === "user") {
     return (
@@ -100,6 +140,9 @@ function Bubble({
             {m.error.message}
             {m.error.code === "LLM_UNAVAILABLE" && " (Genie's AI model is busy or unreachable; your cart is unchanged.)"}
           </p>
+        )}
+        {isLast && !!m.repeatOptions?.length && (
+          <RepeatCards options={m.repeatOptions} disabled={busy} onPick={(n) => onSend(String(n))} />
         )}
         {live && <ConfirmCard c={m.confirmation!} onConfirm={onConfirm} onChange={onChange} disabled={busy} compact />}
         {m.order && (
@@ -174,8 +217,17 @@ export function Chat({
             </div>
           </div>
         )}
-        {messages.map((m) => (
-          <Bubble key={m.id} m={m} pending={pending} busy={busy} onConfirm={onConfirm} onChange={onChange} />
+        {messages.map((m, i) => (
+          <Bubble
+            key={m.id}
+            m={m}
+            pending={pending}
+            busy={busy}
+            isLast={i === messages.length - 1}
+            onConfirm={onConfirm}
+            onChange={onChange}
+            onSend={onSend}
+          />
         ))}
         <div ref={end} />
       </div>

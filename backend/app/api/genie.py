@@ -3,6 +3,9 @@
 Events: token {text}, tool_call {name, arguments, blocked}, tool_result {name, ok, summary},
 cart_updated {cart}, confirmation_required {stage, items, total, eta_min, high_value, ...},
 order_placed {order}, error {code, message},
+repeat_options {options: [{index, restaurant_name, dishes: [{name, quantity}], total,
+                times_ordered, last_ordered}]} (sent with the "Want to repeat a past order?"
+                question; replying "1", "2" or "3" picks one),
 done {thread_id, outcome, awaiting_reply,
       usage {prompt_tokens, completion_tokens, cost_usd, model}}.
 Replying to a confirmation ("yes") is just the next message on the same thread_id.

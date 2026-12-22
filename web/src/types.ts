@@ -118,6 +118,17 @@ export interface Confirmation {
   expires_at: string | null;
 }
 
+/** Genie's repeat_options payload: the past orders offered with "Want to repeat a past order?". */
+export interface RepeatOption {
+  index: number;
+  restaurant_name: string;
+  dishes: { name: string; quantity: number }[];
+  total: number;
+  times_ordered: number;
+  /** YYYY-MM-DD of the last delivered order. */
+  last_ordered: string;
+}
+
 export interface TraceItem {
   kind: "call" | "result";
   name: string;
@@ -134,6 +145,7 @@ export interface ChatMessage {
   text: string;
   trace: TraceItem[];
   confirmation?: Confirmation;
+  repeatOptions?: RepeatOption[];
   order?: Order;
   error?: ApiErrorBody;
   streaming?: boolean;

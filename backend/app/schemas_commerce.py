@@ -200,6 +200,18 @@ class CancelIn(BaseModel):
 # --- Order history ("your usual") -----------------------------------------------------------
 
 
+class UsualsParams(BaseModel):
+    diet: Diet | None = Field(
+        None, description="Diet stated in chat; can only tighten the profile diet"
+    )
+    exclude_allergens: AllergenWords = Field(
+        default=[], description="Allergens stated in chat, added to the profile's for this call"
+    )
+    orderable_only: bool = Field(
+        False, description="Leave out usuals that cannot be ordered right now"
+    )
+
+
 class UsualDish(BaseModel):
     dish_id: str
     name: str
@@ -222,6 +234,7 @@ class Usual(BaseModel):
 class UsualsOut(BaseModel):
     usuals: list[Usual] = Field(description="At most 3, most ordered first")
     hidden_unsafe: int = Field(
-        description="Past usuals left out because a dish now breaks the profile's diet or allergens"
+        description="Past usuals left out because a dish now breaks the profile's diet or "
+        "allergens (or the diet / exclude_allergens passed with this call)"
     )
     note: str | None = None

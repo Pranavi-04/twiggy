@@ -18,6 +18,7 @@ from app.schemas_commerce import (
     SearchParams,
     SearchResult,
     UsualsOut,
+    UsualsParams,
 )
 from app.services import cart, catalog, orders, usuals
 
@@ -109,10 +110,18 @@ async def latest_order(ctx: Ctx, session: Session) -> OrderOut:
 
 
 @router.get("/orders/usuals", tags=["orders"])
-async def order_usuals(ctx: Ctx, session: Session) -> UsualsOut:
+async def order_usuals(
+    params: Annotated[UsualsParams, Query()], ctx: Ctx, session: Session
+) -> UsualsOut:
     """The user's top 3 repeat orders (delivered only), filtered by today's diet and
-    allergens."""
-    return await usuals.usuals(session, ctx)
+    allergens, tightened by any diet / exclude_allergens stated in chat."""
+    return await usuals.usuals(
+        session,
+        ctx,
+        diet=params.diet,
+        exclude_allergens=params.exclude_allergens,
+        orderable_only=params.orderable_only,
+    )
 
 
 @router.get("/orders/{order_id}", tags=["orders"])

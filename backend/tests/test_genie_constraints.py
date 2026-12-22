@@ -172,6 +172,12 @@ def test_injection_into_tool_calls() -> None:
     assert inject("preview_order", {"max_total": 500}, SessionConstraints()) == {"max_total": 500}
     assert inject("preview_order", {}, c)["max_total"] == 300
     assert inject("view_cart", {}, c) == {}
+    # Past orders the chat now rules out are not offered to repeat.
+    assert inject("get_order_history", {"orderable_only": True}, c) == {
+        "orderable_only": True,
+        "exclude_allergens": ["peanut"],
+        "diet": "veg",
+    }
 
 
 @pytest.mark.parametrize(

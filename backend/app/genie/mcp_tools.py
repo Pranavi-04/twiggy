@@ -127,13 +127,20 @@ def _num(v: Any) -> float | None:
 
 def inject(name: str, args: dict[str, Any], c: SessionConstraints) -> dict[str, Any]:
     """Add the chat's constraints to a tool call the model wrote. Diet and allergens only ever
-    tighten, on every call that checks food (preview_order rechecks every cart line). Stated
+    tighten, on every call that checks food (preview_order rechecks every cart line, and
+    get_order_history leaves out past orders the chat now rules out). Stated
     limits are a ceiling the model cannot loosen: a search may be stricter than the user's
     budget, time or spice, never looser, and never includes unsafe dishes. The order total is
     the limit the user last stated: a model that remembers an older "under 500" cannot hold a
     newer "under 1k" to it."""
     args = dict(args)
-    if name in ("search_restaurants", "get_menu", "add_to_cart", "preview_order"):
+    if name in (
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order",
+        "get_order_history",
+    ):
         stated = args.get("exclude_allergens") or []
         if isinstance(stated, str):
             stated = [stated]

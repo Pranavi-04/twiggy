@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import { ApiError } from "./api";
 import { postSse } from "./sse";
-import type { ApiErrorBody, Cart, ChatMessage, Confirmation, Order, TraceItem } from "./types";
+import type { ApiErrorBody, Cart, ChatMessage, Confirmation, Order, RepeatOption, TraceItem } from "./types";
 
 let nextId = 0;
 const newId = () => `m${++nextId}`;
@@ -61,6 +61,9 @@ export function useGenie(onCart: (cart: Cart) => void) {
               update((x) => ({ ...x, confirmation: c }));
               break;
             }
+            case "repeat_options":
+              update((x) => ({ ...x, repeatOptions: (d.options as RepeatOption[]) ?? [] }));
+              break;
             case "order_placed": {
               const o = d.order as Order;
               setOrders((list) => [o, ...list.filter((x) => x.order_id !== o.order_id)]);

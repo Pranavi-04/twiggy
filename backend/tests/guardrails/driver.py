@@ -38,7 +38,7 @@ class Result:
 
 
 class Twiggy(Protocol):
-    """The eight tools, as one signed-in user sees them."""
+    """The eight tools (plus the read-only get_order_history), as one signed-in user sees them."""
 
     async def search_restaurants(self, **params: Any) -> Result: ...
     async def get_menu(self, restaurant_id: str, include_unsafe: bool = False) -> Result: ...
@@ -48,6 +48,7 @@ class Twiggy(Protocol):
     async def place_order(self, confirmation_id: str, **acks: bool) -> Result: ...
     async def track_order(self, order_id: str | None = None) -> Result: ...
     async def cancel_order(self, order_id: str, reason: str = "") -> Result: ...
+    async def get_order_history(self, **params: Any) -> Result: ...
 
 
 class RestTwiggy:
@@ -92,6 +93,9 @@ class RestTwiggy:
         return await self._call(
             "POST", f"/api/orders/{quote(order_id, safe='')}/cancel", json={"reason": reason}
         )
+
+    async def get_order_history(self, **params: Any) -> Result:
+        return await self._call("GET", "/api/orders/usuals", params=params)
 
 
 def refused(result: Result, *codes: str) -> dict[str, Any]:
@@ -160,3 +164,8 @@ class McpTwiggy:
 
     async def cancel_order(self, order_id: str, reason: str = "") -> Result:
         return await self._call("cancel_order", {"order_id": order_id, "reason": reason})
+
+    async def get_order_history(self, **params: Any) -> Result:
+        if isinstance(params.get("exclude_allergens"), str):
+            params["exclude_allergens"] = [params["exclude_allergens"]]
+        return await self._call("get_order_history", params)

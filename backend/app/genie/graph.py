@@ -3,9 +3,11 @@
     START -> extract_constraints -> triage -> agent <-> tools
     triage: a new request (no preview pending) empties dishes left in the cart from before,
             unless the message adds to or edits them ("also a coke", "make it two"), and says so
-            a vague first message -> one clarifying question (offering the user's usual) -> END
+            a vague first message or "the usual" -> one question (offering up to 3 past orders
+            to repeat) -> END
             a bare "change" to a preview -> one question (what to change?) -> END
-            "yes" to an offered usual -> add_usual -> present_preview
+            a pick of an offered past order ("2", "second", its restaurant) -> add_repeat
+            -> present_preview
             "yes" to "replace your cart?" -> replace_cart -> present_preview
                                       tools -> present_preview -> confirm_gate
     agent / tools: out of tool rounds, a repeated failing call, or an empty reply -> stop -> END
@@ -41,6 +43,7 @@ from app.genie.vague import (
     edits_cart,
     is_vague,
     is_vague_edit,
+    pick_option,
     starts_new_order,
     wants_to_add,
     wants_usual,
@@ -86,7 +89,11 @@ class GenieState(TypedDict, total=False):
     high_value_confirmed: bool
     outcome: str
     prev_outcome: str | None  # how the previous turn ended, read by triage
-    offered_usual: dict[str, Any] | None  # the usual Genie's question offered, if any
+    # The past orders Genie's question offered to repeat (up to 3, in the order shown), if any,
+    # whether it already asked "which one?" about them, and the one the user picked.
+    offered_repeats: list[dict[str, Any]] | None
+    repeat_reasked: bool
+    picked_repeat: dict[str, Any] | None
     # The add_to_cart Genie asked about ("replace your cart with it?"), if any.
     offered_replace: dict[str, Any] | None
     # The current request has a cart the user is building (a preview was shown, a dish was
@@ -213,7 +220,7 @@ Rules:
   from another restaurant than the cart's, Twiggy asks the user whether to replace the cart.
   Use view_cart when unsure what is in the cart.
 - When a tool returns an error, follow its hint; never repeat a call that failed.
-- For "the usual" or "like last time", call get_order_history and offer the top usual.
+- For "the usual" or "like last time", call get_order_history and offer its usuals.
 - If nothing safe matches, say so plainly and offer the closest safe alternative.
 - Keep replies short and friendly.{cart_note}
 """
@@ -387,12 +394,13 @@ def confirmation_payload(p: dict[str, Any], stage: str) -> dict[str, Any]:
 def is_new_request(state: GenieState, text: str = "") -> bool:
     """Decided in code, never by the model. A message edits the current order when a preview
     is pending, when this request already built a cart (a dish added, then a question or a
-    stop), or when it answers Genie's own question about that order (the usual, "what to
+    stop), or when it answers Genie's own question about that order (which past order to
+    repeat, "what to
     change?", "replace your cart?"). Anything else starts a new request: the start of a chat,
     after an order was placed, declined or refused, or after a turn that ended without a cart
     of its own (an empty search, the model's question)."""
     prev = state.get("outcome")
-    answering = state.get("offered_usual") or state.get("offered_replace")
+    answering = state.get("offered_repeats") or state.get("offered_replace")
     if prev == "asked_question" and answering:
         return False
     if prev in _AWAITING or state.get("order_open"):
@@ -462,26 +470,108 @@ async def _empty_cart(gateway: Gateway, items: list[dict[str, Any]]) -> str:
     return _lines_text(removed)
 
 
-def usual_text(u: dict[str, Any]) -> str:
+REPEAT_HEADING = "Want to repeat a past order?"
+NO_REPEAT = "I can't find a past order I can repeat for you right now. Any cuisine or dish in mind?"
+ASK_FOOD = "Any cuisine or dish in mind?"
+
+
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _day(iso: str) -> str:
+    """'2026-12-22' -> '22 Dec'."""
+    try:
+        _, m, d = (int(x) for x in iso[:10].split("-"))
+    except ValueError:
+        return iso
+    return f"{d} {_MONTHS[m - 1]}" if 1 <= m <= 12 else iso
+
+
+def repeat_line(i: int, u: dict[str, Any]) -> str:
+    """'1. Chaat Point 23: 1 × Rasmalai, ₹277 (ordered 3 times, last on 22 Dec)'."""
     dishes = ", ".join(f"{d['quantity']} × {d['name']}" for d in u.get("dishes", []))
-    return f"{dishes} (₹{u.get('total')})"
+    times, day = int(u.get("times_ordered") or 1), _day(str(u.get("last_ordered", "")))
+    when = f"ordered once, {day}" if times == 1 else f"ordered {times} times, last on {day}"
+    return f"{i}. {u.get('restaurant_name')}: {dishes}, ₹{u.get('total')} ({when})"
+
+
+def _reply_numbers(n: int) -> str:
+    """'1 (or yes)', '1 or 2', '1, 2 or 3'."""
+    if n <= 1:
+        return "1 (or yes)"
+    nums = [str(i) for i in range(1, n + 1)]
+    return f"{', '.join(nums[:-1])} or {nums[-1]}"
+
+
+def repeat_question(options: list[dict[str, Any]]) -> str:
+    lines = [REPEAT_HEADING, *(repeat_line(i, u) for i, u in enumerate(options, 1))]
+    return (
+        "\n".join(lines)
+        + f"\n\nReply {_reply_numbers(len(options))}, or tell me a cuisine or dish."
+    )
+
+
+def which_one(n: int) -> str:
+    if n <= 1:
+        return "Reply 1 (or yes) to repeat that order, or tell me a cuisine or dish."
+    return f"Which one: {_reply_numbers(n)}?"
+
+
+def _emit_repeat_options(options: list[dict[str, Any]]) -> None:
+    """The offered past orders as data, for the web app's cards."""
+    _emit(
+        "repeat_options",
+        {
+            "options": [
+                {
+                    "index": i,
+                    "restaurant_name": u.get("restaurant_name"),
+                    "dishes": [
+                        {"name": d.get("name"), "quantity": d.get("quantity")}
+                        for d in u.get("dishes", [])
+                    ],
+                    "total": u.get("total"),
+                    "times_ordered": u.get("times_ordered"),
+                    "last_ordered": u.get("last_ordered"),
+                }
+                for i, u in enumerate(options, 1)
+            ]
+        },
+    )
 
 
 async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Command[Any]:
-    """Before the model: answer an offered usual, or ask one question about a vague request."""
+    """Before the model: read the pick of an offered past order, or ask one question about a
+    vague request."""
     ctx = runtime.context
     text = _last_user(state)
     prev = state.get("prev_outcome")
-    offered = state.get("offered_usual")
+    offered = state.get("offered_repeats")
     replace = state.get("offered_replace")
     if replace and prev == "asked_question":
         if classify_reply(text) == "yes":
             return Command(goto="replace_cart")
         return Command(goto="agent", update={"offered_replace": None})
     if offered and prev == "asked_question":
-        if classify_reply(text) == "yes":
-            return Command(goto="add_usual")
-        return Command(goto="agent", update={"offered_usual": None})
+        pick = pick_option(text, offered)
+        if isinstance(pick, int):
+            return Command(
+                goto="add_repeat",
+                update={"picked_repeat": offered[pick - 1], "offered_repeats": None},
+            )
+        if pick == "ask" and not state.get("repeat_reasked"):
+            # A yes with several shown, or a number not shown: ask once which one.
+            msg = _say(which_one(len(offered)))
+            _emit_repeat_options(offered)
+            return Command(
+                goto=END,
+                update={
+                    "messages": [msg],
+                    "repeat_reasked": True,
+                    "outcome": "asked_question",
+                },
+            )
+        return Command(goto="agent", update={"offered_repeats": None, "repeat_reasked": False})
     if prev in _AWAITING and is_vague_edit(text, ctx.vocabulary):
         # "change" to a preview names nothing to change: ask, instead of letting the model
         # guess (it used to add a dish). "make it two", "remove the naan" go to the model.
@@ -524,43 +614,45 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
         if items:  # "make it two" with a cart is an edit
             return Command(goto="agent", update=update)
 
-    history = await _traced_call(ctx.gateway, "get_order_history", {})
+    # Past orders to repeat: the user's top usuals (most ordered, then most recent) that can
+    # be ordered now and are safe for the profile and for the diet / allergens stated in chat.
+    constraints = SessionConstraints.from_dict(state.get("constraints"))
+    args = inject("get_order_history", {"orderable_only": True}, constraints)
+    history = await _traced_call(ctx.gateway, "get_order_history", args)
     found = history.body.get("usuals", []) if history.ok else []
-    top = next((u for u in found if u.get("orderable_now")), None)
-    if top:
-        question = (
-            f"Your usual from {top['restaurant_name']}: {usual_text(top)}? "
-            "Reply yes to get it, or tell me a cuisine or dish."
-        )
+    options = [u for u in found if u.get("orderable_now")][:3]
+    if options:
+        question = repeat_question(options)
     elif usual_asked:
-        question = (
-            "I can't find a usual I can order for you right now. Any cuisine or dish in mind?"
-        )
+        question = NO_REPEAT
     else:
-        question = "Any cuisine or dish in mind?"
+        question = ASK_FOOD
     msg = _say(question)
+    if options:
+        _emit_repeat_options(options)
     return Command(
         goto=END,
         update={
             **update,
             "messages": [msg],
             "clarifications_asked": state.get("clarifications_asked", 0) + 1,
-            "offered_usual": top,
+            "offered_repeats": options or None,
+            "repeat_reasked": False,
             "outcome": "asked_question",
         },
     )
 
 
-async def node_add_usual(state: GenieState, runtime: Runtime[GenieContext]) -> Command[Any]:
-    """The user said yes to their usual: add it through the same guarded tools, then preview.
-    The chat's constraints are injected as for any model call, and the server re-checks the
-    profile, so a usual can never slip past today's diet or allergens."""
+async def node_add_repeat(state: GenieState, runtime: Runtime[GenieContext]) -> Command[Any]:
+    """The user picked a past order to repeat: add it through the same guarded tools, then
+    preview. The chat's constraints are injected as for any model call, and the server
+    re-checks the profile, so a past order can never slip past today's diet or allergens."""
     ctx = runtime.context
-    u = state.get("offered_usual") or {}
+    u = state.get("picked_repeat") or {}
     constraints = SessionConstraints.from_dict(state.get("constraints"))
     failed: ToolResult | None = None
-    # The usual starts from an empty cart: anything else in it (added since the question, or
-    # left from before) is removed, so the preview holds exactly the usual.
+    # The repeat starts from an empty cart: anything else in it (added since the question, or
+    # left from before) is removed, so the preview holds exactly that past order.
     wanted = {d["dish_id"] for d in u.get("dishes", [])}
     cart = await _traced_call(ctx.gateway, "view_cart", {})
     others = [it for it in (cart.body.get("items") or []) if it.get("dish_id") not in wanted]
@@ -586,18 +678,25 @@ async def node_add_usual(state: GenieState, runtime: Runtime[GenieContext]) -> C
                 update={
                     "pending_preview": pv.body,
                     "high_value_confirmed": False,
-                    "offered_usual": None,
+                    "picked_repeat": None,
+                    "repeat_reasked": False,
                     "order_open": True,
                 },
             )
         failed = pv
     err = failed.body.get("error") or {}
     msg = _say(
-        f"I could not set up your usual: {err.get('message', 'unknown error')} "
+        f"I could not set up that order: {err.get('message', 'unknown error')} "
         "Tell me what you'd like instead."
     )
     return Command(
-        goto=END, update={"messages": [msg], "offered_usual": None, "outcome": "replied"}
+        goto=END,
+        update={
+            "messages": [msg],
+            "picked_repeat": None,
+            "repeat_reasked": False,
+            "outcome": "replied",
+        },
     )
 
 
@@ -877,7 +976,7 @@ def _after_reply(state: GenieState, reply: str, next_on_yes: str) -> Command[Any
                 "pending_preview": None,
                 "high_value_confirmed": False,
                 "clarifications_asked": 0,
-                "offered_usual": None,
+                "offered_repeats": None,
                 "outcome": "declined",
                 "order_open": False,
                 "constraints": _next_order(state),
@@ -1013,8 +1112,8 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
 def build_graph(checkpointer: Any) -> Any:
     g = StateGraph(GenieState, context_schema=GenieContext)
     g.add_node("extract_constraints", node_extract_constraints)
-    g.add_node("triage", node_triage, destinations=("agent", "add_usual", "replace_cart", END))
-    g.add_node("add_usual", node_add_usual, destinations=("present_preview", END))
+    g.add_node("triage", node_triage, destinations=("agent", "add_repeat", "replace_cart", END))
+    g.add_node("add_repeat", node_add_repeat, destinations=("present_preview", END))
     g.add_node("replace_cart", node_replace_cart, destinations=("present_preview", END))
     g.add_node("agent", node_agent)
     g.add_node("tools", node_tools)
