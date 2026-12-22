@@ -198,6 +198,14 @@ async def add_item(session: AsyncSession, ctx: UserContext, body: CartAddIn) -> 
                 "A cart can hold one restaurant.",
                 status=409,
                 hint="Ask the user, then retry with replace_cart=true to empty the cart first.",
+                details={
+                    "dish_id": dish.id,
+                    "dish_name": dish.name,
+                    "restaurant_id": r.id,
+                    "restaurant_name": r.name,
+                    "cart_restaurant_id": cart.restaurant_id,
+                    "cart_restaurant_name": held.name if held else None,
+                },
             )
         await session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
         existing = None

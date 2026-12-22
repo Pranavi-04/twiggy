@@ -72,3 +72,32 @@ def is_vague_edit(text: str, vocabulary: frozenset[str]) -> bool:
     if not all(w in _EDIT_WORDS or w in _EDIT_FILLER for w in words):
         return False
     return is_vague(text, vocabulary)
+
+
+# Words that ask to add to what is already in the cart ("also a coke", "add a naan", "and a
+# lassi", "one more"), checked when a new request finds dishes left in the cart. Without one,
+# a new request starts from an empty cart.
+_ADDITIVE = re.compile(
+    r"\b(?:add|adding|also|plus|as well|along with|in addition)\b"
+    r"|^\s*and\b"
+    r"|\b(?:one|two|three|another|some|\d+)\s+more\b|\bmore of\b",
+    re.I,
+)
+
+
+def wants_to_add(text: str) -> bool:
+    """True when the message asks to add to the existing cart rather than start over."""
+    return bool(_ADDITIVE.search(text))
+
+
+# Words that edit what is already in the cart ("make it two", "remove the naan"): with no
+# preview pending they still refer to the cart, so a new request keeps it for the model.
+_CART_EDIT = re.compile(
+    r"\bmake (?:it|that|them|those)\b|\b(?:remove|delete|drop)\b|\b(?:my|the) cart\b",
+    re.I,
+)
+
+
+def edits_cart(text: str) -> bool:
+    """True when the message edits the existing cart ("make it two", "remove the naan")."""
+    return bool(_CART_EDIT.search(text))

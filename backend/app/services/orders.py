@@ -14,13 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clock import clock
 from app.config import get_settings
-from app.domain.safety import HIGH_VALUE_PAISE
+from app.domain.safety import HIGH_VALUE_PAISE, Restrictions
 from app.errors import AppError
-from app.models import CartItem, Order, OrderEvent, OrderPreview, Restaurant
+from app.models import CartItem, Dish, Order, OrderEvent, OrderPreview, Restaurant
 from app.schemas import format_rupees
 from app.schemas_commerce import CartLine, OrderEventOut, OrderOut, PlaceIn, PreviewOut
 from app.services import cart as carts
-from app.services.catalog import restaurant_is_open, violations_for
+from app.services.catalog import restaurant_is_open, restrictions_for, violations_for
 from app.services.context import UserContext
 
 ACTIVE = ("PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY")
@@ -55,9 +55,48 @@ async def notify(session: AsyncSession, order: Order) -> None:
 # --- Preview --------------------------------------------------------------------------------
 
 
+def _conflicts(lines: list[tuple[CartItem, Dish]], restr: Restrictions) -> AppError | None:
+    """One refusal naming every cart line that breaks the restrictions, or None."""
+    bad = [(d, v) for _, d in lines if (v := violations_for(d, restr))]
+    if not bad:
+        return None
+    every = [x for _, v in bad for x in v]
+    # Allergens first, as add_to_cart does: they are the dangerous kind.
+    code = (
+        "ALLERGEN_CONFLICT"
+        if any(x.code == "ALLERGEN_CONFLICT" for x in every)
+        else ("DIET_CONFLICT")
+    )
+    return AppError(
+        code,
+        " ".join(x.message for x in every) + " Nothing was previewed.",
+        status=409,
+        hint="Remove these dishes (add_to_cart mode=set quantity=0) or ask the user.",
+        details={
+            "dish_id": bad[0][0].id,
+            "lines": [
+                {
+                    "dish_id": d.id,
+                    "name": d.name,
+                    "reasons": [x.message for x in v],
+                    "conflicts": [x.allergen or x.code for x in v],
+                }
+                for d, v in bad
+            ],
+        },
+    )
+
+
 async def preview(
-    session: AsyncSession, ctx: UserContext, max_total_rupees: float | None = None
+    session: AsyncSession,
+    ctx: UserContext,
+    max_total_rupees: float | None = None,
+    diet: str | None = None,
+    exclude_allergens: list[str] | None = None,
 ) -> PreviewOut:
+    """diet and exclude_allergens are restrictions the user stated in chat: every cart line,
+    including ones added earlier, is checked against them and the profile."""
+    restr = restrictions_for(ctx, diet, exclude_allergens or [])
     cart = await carts.lock_cart(session, ctx)
     lines = await carts.cart_lines(session, cart)
     if not lines or cart.restaurant_id is None:
@@ -77,8 +116,7 @@ async def preview(
             hint="Empty the cart and choose an open restaurant.",
         )
 
-    repriced = False
-    for item, dish in lines:
+    for _, dish in lines:
         if not dish.is_available:
             raise AppError(
                 "DISH_UNAVAILABLE",
@@ -87,14 +125,11 @@ async def preview(
                 hint="Remove it with add_to_cart mode=set quantity=0.",
                 details={"dish_id": dish.id},
             )
-        if v := violations_for(dish, ctx.restrictions):  # the profile may have changed
-            raise AppError(
-                v[0].code,
-                " ".join(x.message for x in v),
-                status=409,
-                hint="Remove it with add_to_cart mode=set quantity=0.",
-                details={"dish_id": dish.id},
-            )
+    # The profile may have changed since a line was added, and the chat may state more.
+    if conflict := _conflicts(lines, restr):
+        raise conflict
+    repriced = False
+    for item, dish in lines:
         if item.unit_price_paise != dish.price_paise:
             item.unit_price_paise = dish.price_paise
             repriced = True

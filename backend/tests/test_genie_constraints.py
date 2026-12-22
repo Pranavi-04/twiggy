@@ -9,7 +9,7 @@ from app.config import get_settings
 from app.genie.constraints import SessionConstraints, extract_constraints
 from app.genie.graph import classify_reply, guard_repeat_add, stop_text
 from app.genie.mcp_tools import inject, simplify_schema
-from app.genie.vague import is_vague_edit
+from app.genie.vague import edits_cart, is_vague_edit, wants_to_add
 
 INTENTS = json.loads((get_settings().dataset_dir / "intents.json").read_text(encoding="utf-8"))
 
@@ -263,3 +263,83 @@ def test_stop_text_is_built_from_the_cart_and_the_error() -> None:
     assert text.startswith("I couldn't finish: Naan is not available. Pick X. Your cart has 1 ×")
     assert "your cart is empty" in stop_text({"items": []}, None, SessionConstraints())
     assert "bit more" not in stop_text(None, {"code": "TOOL_NOT_ALLOWED"}, SessionConstraints())
+
+
+def test_stated_limits_cannot_be_loosened() -> None:
+    c = extract_constraints("mild, under 300, in 30 minutes, no peanuts, I am vegetarian")
+    s = inject(
+        "search_restaurants",
+        {"max_price": 500, "max_eta_min": 120, "spice_max": 5, "include_unsafe": True},
+        c,
+    )
+    assert (s["max_price"], s["max_eta_min"], s["spice_max"]) == (300, 30, 2)
+    assert s["include_unsafe"] is False
+    # Stricter than stated is the model's call.
+    s = inject("search_restaurants", {"max_price": 150, "max_eta_min": 20, "spice_max": 1}, c)
+    assert (s["max_price"], s["max_eta_min"], s["spice_max"]) == (150, 20, 1)
+    hot = extract_constraints("something spicy")
+    assert inject("search_restaurants", {"spice_min": 1}, hot)["spice_min"] == 3
+    assert inject("search_restaurants", {"spice_min": 4}, hot)["spice_min"] == 4
+    # Junk from the model is replaced by the stated limit.
+    assert inject("search_restaurants", {"max_price": "lots"}, c)["max_price"] == 300
+    # Nothing stated: the model's values pass, and include_unsafe=false is not added.
+    assert inject("search_restaurants", {"max_price": 900}, SessionConstraints()) == {
+        "max_price": 900
+    }
+    assert inject("get_menu", {"restaurant_id": "R1", "only_safe_for_me": False}, c)[
+        "only_safe_for_me"
+    ]
+    assert "only_safe_for_me" not in inject("get_menu", {"restaurant_id": "R1"}, c)
+
+
+def test_preview_gets_the_chats_diet_and_allergens() -> None:
+    c = extract_constraints("no peanuts, I am vegetarian, under 300")
+    assert inject("preview_order", {}, c) == {
+        "exclude_allergens": ["peanut"],
+        "diet": "veg",
+        "max_total": 300,
+    }
+
+
+def test_the_model_cannot_empty_another_restaurants_cart() -> None:
+    a = inject("add_to_cart", {"dish_id": "D0001", "replace_cart": True}, SessionConstraints())
+    assert a["replace_cart"] is False
+    assert "replace_cart" not in inject("add_to_cart", {"dish_id": "D0001"}, SessionConstraints())
+
+
+@pytest.mark.parametrize(
+    ("text", "adds"),
+    [
+        ("also a coke", True),
+        ("add a gulab jamun", True),
+        ("add to my cart", True),
+        ("a lassi as well", True),
+        ("plus a naan", True),
+        ("and a masala dosa", True),
+        ("one more", True),
+        ("2 more rotis", True),
+        ("want something tangy under 300", False),
+        ("something spicy, not too hot", False),
+        ("a paneer and a naan", False),
+        ("something more filling", False),
+        ("the usual", False),
+    ],
+)
+def test_additive_wording(text: str, adds: bool) -> None:
+    assert wants_to_add(text) is adds
+
+
+@pytest.mark.parametrize(
+    ("text", "edits"),
+    [
+        ("make it two", True),
+        ("remove the naan", True),
+        ("drop the coke", True),
+        ("what's in my cart", True),
+        ("want something tangy under 300", False),
+        ("make me something spicy", False),
+        ("chole bhature please", False),
+    ],
+)
+def test_cart_edit_wording(text: str, edits: bool) -> None:
+    assert edits_cart(text) is edits

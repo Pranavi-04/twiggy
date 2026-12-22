@@ -1,12 +1,17 @@
 """Genie as a LangGraph graph.
 
     START -> extract_constraints -> triage -> agent <-> tools
-    triage: a vague first message -> one clarifying question (offering the user's usual) -> END
+    triage: a new request (no preview pending) empties dishes left in the cart from before,
+            unless the message adds to or edits them ("also a coke", "make it two"), and says so
+            a vague first message -> one clarifying question (offering the user's usual) -> END
             a bare "change" to a preview -> one question (what to change?) -> END
             "yes" to an offered usual -> add_usual -> present_preview
+            "yes" to "replace your cart?" -> replace_cart -> present_preview
                                       tools -> present_preview -> confirm_gate
     agent / tools: out of tool rounds, a repeated failing call, or an empty reply -> stop -> END
                    (stop explains, from the real cart and the last error, why it gave up)
+                   a dish from another restaurant than the cart's -> stop asks whether to
+                   replace the cart (the model never sets replace_cart itself) -> END
     confirm_gate: yes -> (present_high_value -> high_value_gate: yes ->) place
                   no  -> END (nothing ordered)
                   anything else -> extract_constraints (a new turn)
@@ -32,7 +37,7 @@ from langgraph.types import Command, interrupt
 from app.genie.constraints import SessionConstraints, extract_constraints
 from app.genie.llm import LLM, Message
 from app.genie.mcp_tools import LLM_TOOLS, ToolResult, for_llm, inject
-from app.genie.vague import is_vague, is_vague_edit, wants_usual
+from app.genie.vague import edits_cart, is_vague, is_vague_edit, wants_to_add, wants_usual
 
 HIGH_VALUE_RUPEES = 2000
 RETRY_PREVIEW_CODES = frozenset({"CONFIRMATION_EXPIRED", "CART_CHANGED", "PRICE_CHANGED"})
@@ -75,10 +80,18 @@ class GenieState(TypedDict, total=False):
     outcome: str
     prev_outcome: str | None  # how the previous turn ended, read by triage
     offered_usual: dict[str, Any] | None  # the usual Genie's question offered, if any
+    # The add_to_cart Genie asked about ("replace your cart with it?"), if any.
+    offered_replace: dict[str, Any] | None
+    # The current request has a cart the user is building (a preview was shown, a dish was
+    # added, or Genie asked about an edit). While it is open, a message edits that order;
+    # otherwise it is a new request (see node_extract_constraints).
+    order_open: bool
     order: dict[str, Any] | None
-    # This user message's tool bookkeeping, reset by extract_constraints: dishes added
-    # ("added"), failed calls by key ("failed"), error codes seen ("codes"), the last server
-    # error ("error") and why the turn stopped early ("stop": rounds / loop / empty).
+    # This user message's tool bookkeeping, reset by extract_constraints: whether it is a new
+    # request ("new_request"), dishes added ("added"), failed calls by key ("failed"), error
+    # codes seen ("codes"), the last server error ("error"), why the turn stopped early ("stop":
+    # rounds / loop / empty / mismatch), the add that hit another restaurant's cart
+    # ("mismatch"), and what triage did with dishes left in the cart ("cleared" / "kept").
     turn: dict[str, Any]
 
 
@@ -189,12 +202,13 @@ Rules:
 - Never say an order is placed, confirmed or on its way.
 - add_to_cart adds to what is already in the cart (mode="add"): calling it again adds another
   copy. For "make it two" use mode="set"; to remove a dish use mode="set", quantity=0; to swap
-  a dish, set the old one to 0, then add the new one. replace_cart=true only empties a cart
-  holding ANOTHER restaurant's dishes. Use view_cart when unsure what is in the cart.
+  a dish, set the old one to 0, then add the new one. Do not use replace_cart: if a dish is
+  from another restaurant than the cart's, Twiggy asks the user whether to replace the cart.
+  Use view_cart when unsure what is in the cart.
 - When a tool returns an error, follow its hint; never repeat a call that failed.
 - For "the usual" or "like last time", call get_order_history and offer the top usual.
 - If nothing safe matches, say so plainly and offer the closest safe alternative.
-- Keep replies short and friendly.
+- Keep replies short and friendly.{cart_note}
 """
 
 
@@ -207,7 +221,21 @@ def system_message(state: GenieState) -> Message:
             " Pick sensible defaults (the profile's budget, the highest-rated safe match), say"
             " which default you used, and continue."
         )
-    text = SYSTEM_PROMPT.format(constraints=c.describe(), clarify_note=clarify_note)
+    turn = state.get("turn") or {}
+    cart_note = ""
+    if turn.get("cleared"):
+        cart_note = (
+            f"\n- This is a new request. Twiggy emptied the cart first and told the user: "
+            f'"{turn["cleared"]}" Build the new order from scratch.'
+        )
+    elif turn.get("kept"):
+        cart_note = (
+            f"\n- The cart already holds {turn['kept']} from before, and the user asked to add "
+            "to it or edit it: keep those dishes unless they say otherwise."
+        )
+    text = SYSTEM_PROMPT.format(
+        constraints=c.describe(), clarify_note=clarify_note, cart_note=cart_note
+    )
     return {"role": "system", "content": text}
 
 
@@ -349,20 +377,39 @@ def confirmation_payload(p: dict[str, Any], stage: str) -> dict[str, Any]:
 # --- Nodes ----------------------------------------------------------------------------------
 
 
+def is_new_request(state: GenieState) -> bool:
+    """Decided in code, never by the model. A message edits the current order when a preview
+    is pending, when this request already built a cart (a dish added, then a question or a
+    stop), or when it answers Genie's own question about that order (the usual, "what to
+    change?", "replace your cart?"). Anything else starts a new request: the start of a chat,
+    after an order was placed, declined or refused, or after a turn that ended without a cart
+    of its own (an empty search, the model's question)."""
+    prev = state.get("outcome")
+    if prev in _AWAITING or state.get("order_open"):
+        return False
+    answering = state.get("offered_usual") or state.get("offered_replace")
+    return not (prev == "asked_question" and answering)
+
+
 def node_extract_constraints(state: GenieState) -> dict[str, Any]:
     last = next(
         (m["content"] for m in reversed(state.get("messages", [])) if m["role"] == "user"), ""
     )
-    merged = SessionConstraints.from_dict(state.get("constraints")).merge(
-        extract_constraints(str(last))
-    )
-    return {
+    new = is_new_request(state)
+    current = SessionConstraints.from_dict(state.get("constraints"))
+    if new:  # an earlier order's budget, time and spice do not carry over; diet and allergens do
+        current = current.for_next_order()
+    merged = current.merge(extract_constraints(str(last)))
+    update: dict[str, Any] = {
         "constraints": merged.to_dict(),
         "tool_rounds": 0,
-        "turn": {},
+        "turn": {"new_request": new},
         "prev_outcome": state.get("outcome"),
         "outcome": "replied",
     }
+    if new:
+        update["order_open"] = False
+    return update
 
 
 # A new request starts after these (or at the start of a thread); only then does triage look
@@ -388,6 +435,22 @@ async def _traced_call(gateway: Gateway, name: str, args: dict[str, Any]) -> Too
     return r
 
 
+def _lines_text(items: list[dict[str, Any]]) -> str:
+    """'1 × Pani Puri (Special), 1 × Dabeli (Special)'."""
+    return ", ".join(f"{it.get('quantity')} × {it.get('name')}" for it in items)
+
+
+async def _empty_cart(gateway: Gateway, items: list[dict[str, Any]]) -> str:
+    """Remove these cart lines through the same tool any client uses (mode=set, quantity=0),
+    traced like every graph call. Returns the lines actually removed, as text."""
+    removed = []
+    for it in items:
+        args = {"dish_id": it["dish_id"], "quantity": 0, "mode": "set"}
+        if (await _traced_call(gateway, "add_to_cart", args)).ok:
+            removed.append(it)
+    return _lines_text(removed)
+
+
 def usual_text(u: dict[str, Any]) -> str:
     dishes = ", ".join(f"{d['quantity']} × {d['name']}" for d in u.get("dishes", []))
     return f"{dishes} (₹{u.get('total')})"
@@ -399,6 +462,11 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
     text = _last_user(state)
     prev = state.get("prev_outcome")
     offered = state.get("offered_usual")
+    replace = state.get("offered_replace")
+    if replace and prev == "asked_question":
+        if classify_reply(text) == "yes":
+            return Command(goto="replace_cart")
+        return Command(goto="agent", update={"offered_replace": None})
     if offered and prev == "asked_question":
         if classify_reply(text) == "yes":
             return Command(goto="add_usual")
@@ -412,17 +480,38 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
                 "messages": [_say(EDIT_QUESTION)],
                 "clarifications_asked": state.get("clarifications_asked", 0) + 1,
                 "outcome": "asked_question",
+                "order_open": True,
             },
         )
+    update: dict[str, Any] = {}
+    items: list[dict[str, Any]] | None = None  # the cart's lines, once read
+    turn = dict(state.get("turn") or {})
+    if turn.get("new_request"):
+        # A new request never silently mixes in dishes left from before: empty the cart,
+        # unless the message adds to it ("also a coke") or edits it ("make it two").
+        cart = await _traced_call(ctx.gateway, "view_cart", {})
+        items = list(cart.body.get("items") or []) if cart.ok else None
+        if items and not (wants_to_add(text) or edits_cart(text)):
+            removed = await _empty_cart(ctx.gateway, items)
+            if removed:
+                note = f"I cleared {removed} left in your cart from before."
+                _emit("token", {"text": note + "\n\n"})
+                turn["cleared"] = note
+            items = []
+        elif items:
+            turn["kept"] = _lines_text(items)
+        update["turn"] = turn
     if not (prev is None or prev in _FRESH):
-        return Command(goto="agent")
+        return Command(goto="agent", update=update)
     usual_asked = wants_usual(text)
     if not usual_asked:
         if not is_vague(text, ctx.vocabulary):
-            return Command(goto="agent")
-        cart = await _traced_call(ctx.gateway, "view_cart", {})
-        if cart.ok and cart.body.get("items"):  # "make it two" with a cart is an edit
-            return Command(goto="agent")
+            return Command(goto="agent", update=update)
+        if items is None:
+            cart = await _traced_call(ctx.gateway, "view_cart", {})
+            items = list(cart.body.get("items") or []) if cart.ok else []
+        if items:  # "make it two" with a cart is an edit
+            return Command(goto="agent", update=update)
 
     history = await _traced_call(ctx.gateway, "get_order_history", {})
     found = history.body.get("usuals", []) if history.ok else []
@@ -442,6 +531,7 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
     return Command(
         goto=END,
         update={
+            **update,
             "messages": [msg],
             "clarifications_asked": state.get("clarifications_asked", 0) + 1,
             "offered_usual": top,
@@ -458,6 +548,13 @@ async def node_add_usual(state: GenieState, runtime: Runtime[GenieContext]) -> C
     u = state.get("offered_usual") or {}
     constraints = SessionConstraints.from_dict(state.get("constraints"))
     failed: ToolResult | None = None
+    # The usual starts from an empty cart: anything else in it (added since the question, or
+    # left from before) is removed, so the preview holds exactly the usual.
+    wanted = {d["dish_id"] for d in u.get("dishes", [])}
+    cart = await _traced_call(ctx.gateway, "view_cart", {})
+    others = [it for it in (cart.body.get("items") or []) if it.get("dish_id") not in wanted]
+    if cart.ok and others:
+        await _empty_cart(ctx.gateway, others)
     for d in u.get("dishes", []):
         args = inject(
             "add_to_cart",
@@ -479,6 +576,7 @@ async def node_add_usual(state: GenieState, runtime: Runtime[GenieContext]) -> C
                     "pending_preview": pv.body,
                     "high_value_confirmed": False,
                     "offered_usual": None,
+                    "order_open": True,
                 },
             )
         failed = pv
@@ -554,6 +652,7 @@ async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
     out: list[Message] = []
     preview: dict[str, Any] | None = None
     preview_called = False
+    cart_changed = False
     for call in state["messages"][-1].get("tool_calls", []):
         name = call["function"]["name"]
         if stop:  # the turn is over: answer the remaining calls without running them
@@ -616,12 +715,18 @@ async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
         if result.ok and name in ("add_to_cart", "view_cart"):
             _emit("cart_updated", {"cart": result.body})
         if result.ok and name == "add_to_cart" and args:
+            cart_changed = True
             dish = _dish(args)
             if dish and dish not in added and args.get("quantity", 1) != 0:
                 added.append(dish)
         if not result.ok:
             code = result.error_code or "ERROR"
-            if code not in GRAPH_ERROR_CODES:
+            if code == "CART_RESTAURANT_MISMATCH" and name == "add_to_cart" and args:
+                # Emptying the cart for another restaurant is the user's call: ask them.
+                err = result.body.get("error") or {}
+                turn["mismatch"] = {"args": args, "details": err.get("details") or {}}
+                stop = "mismatch"
+            elif code not in GRAPH_ERROR_CODES:
                 turn["error"] = result.body.get("error") or {"code": code}
                 if repeated or code in codes:  # the same failure again: the model is looping
                     stop = "loop"
@@ -643,6 +748,8 @@ async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
         )
     turn.update(added=added, failed=failed, codes=codes, stop=stop)
     update: dict[str, Any] = {"messages": out, "tool_rounds": rounds, "turn": turn}
+    if cart_changed:  # this request now has a cart of its own: the next message edits it
+        update["order_open"] = True
     if preview_called:
         update["pending_preview"] = preview
         update["high_value_confirmed"] = False
@@ -663,6 +770,9 @@ async def node_stop(state: GenieState, runtime: Runtime[GenieContext]) -> dict[s
     """Out of tool rounds, looping, or no reply: say plainly why, from the real cart and the
     last error, instead of a generic "tell me more"."""
     ctx = runtime.context
+    turn = state.get("turn") or {}
+    if turn.get("stop") == "mismatch":
+        return _ask_replace(turn.get("mismatch") or {})
     cart = await ctx.gateway.call("view_cart", {})
     _log_tool("view_cart", {}, cart)
     if cart.ok:
@@ -675,11 +785,64 @@ async def node_stop(state: GenieState, runtime: Runtime[GenieContext]) -> dict[s
     return {"messages": [_say(text)], "outcome": "replied"}
 
 
+def replace_question(details: dict[str, Any]) -> str:
+    dish = details.get("dish_name")
+    that = f"That dish ({dish})" if dish else "That dish"
+    other = details.get("restaurant_name") or "another restaurant"
+    held = details.get("cart_restaurant_name") or "another restaurant"
+    return f"{that} is from {other}; your cart is from {held}. Replace your cart with it?"
+
+
+def _ask_replace(mismatch: dict[str, Any]) -> dict[str, Any]:
+    """The model tried a dish from another restaurant than the cart's: ask the user, and
+    remember the add so a yes can do it with replace_cart=true."""
+    msg = _say(replace_question(mismatch.get("details") or {}))
+    return {
+        "messages": [msg],
+        "outcome": "asked_question",
+        "offered_replace": {"args": mismatch.get("args") or {}},
+        "order_open": True,
+    }
+
+
+async def node_replace_cart(state: GenieState, runtime: Runtime[GenieContext]) -> Command[Any]:
+    """The user said yes to replacing their cart: the add the model wanted, now with
+    replace_cart=true, then a preview. The chat's constraints are injected again."""
+    ctx = runtime.context
+    constraints = SessionConstraints.from_dict(state.get("constraints"))
+    offer = state.get("offered_replace") or {}
+    args = {**inject("add_to_cart", dict(offer.get("args") or {}), constraints)}
+    args["replace_cart"] = True  # after inject, which strips it from model calls
+    failed = await _traced_call(ctx.gateway, "add_to_cart", args)
+    if failed.ok:
+        failed = await _traced_call(
+            ctx.gateway, "preview_order", inject("preview_order", {}, constraints)
+        )
+        if failed.ok:
+            return Command(
+                goto="present_preview",
+                update={
+                    "pending_preview": failed.body,
+                    "high_value_confirmed": False,
+                    "offered_replace": None,
+                    "order_open": True,
+                },
+            )
+    err = failed.body.get("error") or {}
+    msg = _say(
+        f"I could not replace your cart: {err.get('message', 'unknown error')} "
+        "Tell me what you'd like instead."
+    )
+    return Command(
+        goto=END, update={"messages": [msg], "offered_replace": None, "outcome": "replied"}
+    )
+
+
 def node_present_preview(state: GenieState) -> dict[str, Any]:
     p = state["pending_preview"] or {}
     msg = _say(preview_text(p))
     _emit("confirmation_required", confirmation_payload(p, "confirm"))
-    return {"messages": [msg], "outcome": "awaiting_confirmation"}
+    return {"messages": [msg], "outcome": "awaiting_confirmation", "order_open": True}
 
 
 def _next_order(state: GenieState) -> dict[str, Any]:
@@ -705,6 +868,7 @@ def _after_reply(state: GenieState, reply: str, next_on_yes: str) -> Command[Any
                 "clarifications_asked": 0,
                 "offered_usual": None,
                 "outcome": "declined",
+                "order_open": False,
                 "constraints": _next_order(state),
             },
         )
@@ -796,6 +960,7 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
                 "high_value_confirmed": False,
                 "clarifications_asked": 0,
                 "outcome": "placed",
+                "order_open": False,
                 "constraints": _next_order(state),
             },
         )
@@ -826,6 +991,7 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
             "pending_preview": None,
             "high_value_confirmed": False,
             "outcome": "refused",
+            "order_open": False,
         },
     )
 
@@ -836,8 +1002,9 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
 def build_graph(checkpointer: Any) -> Any:
     g = StateGraph(GenieState, context_schema=GenieContext)
     g.add_node("extract_constraints", node_extract_constraints)
-    g.add_node("triage", node_triage, destinations=("agent", "add_usual", END))
+    g.add_node("triage", node_triage, destinations=("agent", "add_usual", "replace_cart", END))
     g.add_node("add_usual", node_add_usual, destinations=("present_preview", END))
+    g.add_node("replace_cart", node_replace_cart, destinations=("present_preview", END))
     g.add_node("agent", node_agent)
     g.add_node("tools", node_tools)
     g.add_node("stop", node_stop)

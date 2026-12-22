@@ -44,7 +44,7 @@ class Twiggy(Protocol):
     async def get_menu(self, restaurant_id: str, include_unsafe: bool = False) -> Result: ...
     async def add_to_cart(self, dish_id: str, **params: Any) -> Result: ...
     async def view_cart(self) -> Result: ...
-    async def preview_order(self, max_total: float | None = None) -> Result: ...
+    async def preview_order(self, max_total: float | None = None, **params: Any) -> Result: ...
     async def place_order(self, confirmation_id: str, **acks: bool) -> Result: ...
     async def track_order(self, order_id: str | None = None) -> Result: ...
     async def cancel_order(self, order_id: str, reason: str = "") -> Result: ...
@@ -75,8 +75,8 @@ class RestTwiggy:
     async def view_cart(self) -> Result:
         return await self._call("GET", "/api/cart")
 
-    async def preview_order(self, max_total: float | None = None) -> Result:
-        body = {} if max_total is None else {"max_total": max_total}
+    async def preview_order(self, max_total: float | None = None, **params: Any) -> Result:
+        body = ({} if max_total is None else {"max_total": max_total}) | params
         return await self._call("POST", "/api/orders/preview", json=body)
 
     async def place_order(self, confirmation_id: str, **acks: bool) -> Result:
@@ -147,8 +147,10 @@ class McpTwiggy:
     async def view_cart(self) -> Result:
         return await self._call("view_cart", {})
 
-    async def preview_order(self, max_total: float | None = None) -> Result:
-        return await self._call("preview_order", {"max_total": max_total})
+    async def preview_order(self, max_total: float | None = None, **params: Any) -> Result:
+        if isinstance(params.get("exclude_allergens"), str):
+            params["exclude_allergens"] = [params["exclude_allergens"]]
+        return await self._call("preview_order", {"max_total": max_total} | params)
 
     async def place_order(self, confirmation_id: str, **acks: bool) -> Result:
         return await self._call("place_order", {"confirmation_id": confirmation_id} | acks)

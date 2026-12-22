@@ -74,8 +74,10 @@ async def clear_cart(ctx: Ctx, session: Session) -> CartOut:
 
 @router.post("/orders/preview", tags=["orders"])
 async def preview_order(body: PreviewIn, ctx: Ctx, session: Session) -> PreviewOut:
+    """Check every cart line against the profile plus any diet / exclude_allergens stated in
+    chat, then issue a confirmation id. A conflicting line refuses the whole preview."""
     try:
-        out = await orders.preview(session, ctx, body.max_total)
+        out = await orders.preview(session, ctx, body.max_total, body.diet, body.exclude_allergens)
     except AppError as exc:
         if exc.code == "PRICE_CHANGED":
             await session.commit()  # keep the repriced cart

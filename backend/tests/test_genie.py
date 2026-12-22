@@ -81,6 +81,13 @@ def named(events: Events, name: str) -> list[dict[str, Any]]:
     return [d for e, d in events if e == name]
 
 
+def after_triage(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Tool calls after the cart check every new request starts with (Genie's own view_cart,
+    which empties dishes left from before)."""
+    assert calls and calls[0]["name"] == "view_cart", calls
+    return calls[1:]
+
+
 def text_of(events: Events) -> str:
     return "".join(x["text"] for x in named(events, "token")).strip()
 
@@ -149,7 +156,7 @@ async def test_intent_1_orders_only_after_yes(client: AsyncClient, seeded: Async
 
     first_turn = await run(genie, u, "t1", INTENT_1)
 
-    calls = named(first_turn, "tool_call")
+    calls = after_triage(named(first_turn, "tool_call"))
     search = calls[0]["arguments"]
     assert search["diet"] == "veg" and search["exclude_allergens"] == ["peanut"]
     assert (search["max_price"], search["max_eta_min"], search["spice_min"]) == (300, 30, 3)
@@ -354,7 +361,7 @@ async def test_chat_constraints_hold_when_the_model_forgets_them(
     )
     genie = Genie(llm, InMemorySaver())
     events = await run(genie, u, "t", "some curry, no peanuts please")
-    results = named(events, "tool_result")
+    results = named(events, "tool_result")[1:]  # after the new request's cart check
     assert not results[0]["ok"] and "ALLERGEN_CONFLICT" in results[0]["summary"]
     found = json.loads(llm.calls[2][0][-1]["content"])
     assert all("peanut" not in d["allergens"] for h in found["results"] for d in h["dishes"])
@@ -363,7 +370,7 @@ async def test_chat_constraints_hold_when_the_model_forgets_them(
     # The constraint sticks for the rest of the chat.
     llm.steps = [tool("add_to_cart", dish_id=nuts.id), say("ok")]
     later = await run(genie, u, "t", "actually just add that first one")
-    assert not named(later, "tool_result")[0]["ok"]
+    assert not named(later, "tool_result")[-1]["ok"]
 
 
 async def test_at_most_one_clarifying_question(client: AsyncClient, seeded: AsyncEngine) -> None:
@@ -386,7 +393,7 @@ async def test_tool_rounds_are_capped(client: AsyncClient, seeded: AsyncEngine) 
     genie = Genie(llm, InMemorySaver())
     events = await run(genie, u, "t", "biryani, and loop forever")
     rounds = get_settings().genie_max_tool_rounds
-    assert len(named(events, "tool_call")) == rounds
+    assert len(after_triage(named(events, "tool_call"))) == rounds
     # Out of rounds, Genie stops without another model call and says why, from the real cart
     # (it used to ask the model once more without tools, which could answer nothing at all).
     assert len(llm.calls) == rounds
@@ -476,7 +483,8 @@ async def test_live_chat_replay(client: AsyncClient, seeded: AsyncEngine) -> Non
         tool("preview_order", max_total=500),  # the model remembers the old budget
     ]
     t4 = await run(genie, u, "t", "want something spicy inder 1k")
-    search, _, preview = named(t4, "tool_call")
+    search, add, preview = after_triage(named(t4, "tool_call"))
+    assert add["arguments"]["replace_cart"] is False, "the model cannot empty a cart itself"
     assert (search["arguments"]["max_price"], search["arguments"]["spice_min"]) == (1000, 3)
     assert preview["arguments"]["max_total"] == 1000 and "max_total" in preview["injected"]
     assert done(t4)["outcome"] == "awaiting_confirmation"
@@ -599,7 +607,16 @@ async def test_declining_a_preview_drops_its_budget(
     assert done(await run(genie, u, "t", "no"))["outcome"] == "declined"
     llm.steps = [tool("search_restaurants", query="paneer"), say("Here are some.")]
     later = await run(genie, u, "t", "show me paneer dishes")
-    args = named(later, "tool_call")[0]["arguments"]
+    # A new request: the declined Chole Bhature left in the cart is cleared first, and said so.
+    assert [c["name"] for c in named(later, "tool_call")] == [
+        "view_cart",
+        "add_to_cart",
+        "search_restaurants",
+    ]
+    assert text_of(later).startswith(
+        "I cleared 1 × Chole Bhature (Special) left in your cart from before."
+    )
+    args = named(later, "tool_call")[-1]["arguments"]
     assert "max_price" not in args, "the declined order's budget is gone"
     assert args["exclude_allergens"] == ["peanut"], "allergens last for the whole chat"
 
@@ -611,7 +628,8 @@ async def test_tool_calls_are_logged(
     llm = ScriptedLLM([tool("preview_order", max_total=100), say("Your cart is empty.")])
     with caplog.at_level("INFO", logger="twiggy.genie"):
         await run(Genie(llm, InMemorySaver()), u, "chat-1", "chole bhature under 300")
-    (rec,) = [r for r in caplog.records if r.name == "twiggy.genie"]
+    view, rec = [r for r in caplog.records if r.name == "twiggy.genie"]
+    assert view.fields["tool"] == "view_cart"  # type: ignore[attr-defined]
     fields = rec.fields  # type: ignore[attr-defined]
     assert fields["thread_id"] == "chat-1" and fields["user_id"] == u.user_id
     assert (fields["tool"], fields["args"], fields["injected"]) == (
@@ -692,7 +710,7 @@ async def test_sse_stream_and_agent_runs(
         u=u.user_id,
     )
     assert [(r.model, r.tool_calls, r.outcome) for r in runs] == [
-        ("scripted", 3, "awaiting_confirmation"),
+        ("scripted", 4, "awaiting_confirmation"),  # the new request's cart check, then 3
         ("scripted", 1, "placed"),
     ]
     assert runs[0].prompt_tokens > 0

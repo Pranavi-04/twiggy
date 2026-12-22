@@ -140,6 +140,12 @@ class PreviewIn(BaseModel):
     max_total: Annotated[float, Field(gt=0, description="Refuse if the total is above, rupees")] | (
         None
     ) = None
+    diet: Diet | None = Field(
+        None, description="Diet stated in chat; every cart line is checked against it"
+    )
+    exclude_allergens: AllergenWords | None = Field(
+        None, description="Allergens stated in chat; every cart line is checked against them"
+    )
 
 
 class PreviewOut(BaseModel):

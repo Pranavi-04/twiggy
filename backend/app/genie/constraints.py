@@ -9,8 +9,10 @@ Two lifetimes:
   whole chat: "no peanuts" is never forgotten.
 - What this order should be (budget, delivery time, spice) belongs to one order. A newly
   stated value replaces the old one (the latest wins: "under 500" then "under 1k" means 1k),
-  and all of them are cleared once an order is placed or the user declines a preview, so the
-  next order starts without the last one's limits.
+  and all of them are cleared once an order is placed or the user declines a preview, and
+  whenever a new request starts (graph.is_new_request: no preview pending and no cart built
+  for the current request), so the next order starts without the last one's limits. Edits to
+  a pending preview ("under 200 instead") still merge, the latest value winning.
 """
 
 import re
@@ -48,7 +50,8 @@ class SessionConstraints:
         )
 
     def for_next_order(self) -> "SessionConstraints":
-        """Drop the per-order limits (after an order is placed or a preview declined)."""
+        """Drop the per-order limits (after an order is placed or a preview declined, and
+        when a new request starts)."""
         return replace(self, max_total=None, max_eta_min=None, spice_min=None, spice_max=None)
 
     @property

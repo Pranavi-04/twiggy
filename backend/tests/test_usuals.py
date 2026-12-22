@@ -191,12 +191,13 @@ async def test_the_usual_is_offered_and_ordered_on_yes(
     text = "".join(x["text"] for x in named(asked, "token"))
     assert text.startswith(f"Your usual from {restaurant}: 2 × {d.name}")
     assert done(asked)["outcome"] == "asked_question"
-    assert [c["name"] for c in named(asked, "tool_call")] == ["get_order_history"]
+    assert [c["name"] for c in named(asked, "tool_call")] == ["view_cart", "get_order_history"]
 
     previewed = await run(genie, u, "t", "yes")
     calls = named(previewed, "tool_call")
-    assert [c["name"] for c in calls] == ["add_to_cart", "preview_order"]
-    add = calls[0]["arguments"]
+    # The usual starts from an empty cart: Genie reads it first (nothing else to remove here).
+    assert [c["name"] for c in calls] == ["view_cart", "add_to_cart", "preview_order"]
+    add = calls[1]["arguments"]
     assert add["dish_id"] == d.id and add["quantity"] == 2 and add["mode"] == "set"
     assert add["exclude_allergens"] == ["peanut"], "the chat's constraints are injected"
     assert done(previewed)["outcome"] == "awaiting_confirmation"
@@ -224,7 +225,7 @@ async def test_a_usual_that_now_breaks_the_profile_is_not_offered(
     text = "".join(x["text"] for x in named(events, "token"))
     assert paneer.name not in text and "Your usual" not in text
     assert text.endswith("Any cuisine or dish in mind?")
-    result = named(events, "tool_result")[0]
+    result = named(events, "tool_result")[-1]
     assert "1 hidden as unsafe" in result["summary"]
 
 
@@ -246,7 +247,7 @@ async def test_specific_request_gets_no_question(client: AsyncClient, seeded: As
     u = await make_user(client)
     llm = ScriptedLLM([tool("search_restaurants", query="paneer", limit=1), say("Here you go.")])
     events = await run(Genie(llm, InMemorySaver()), u, "t", "paneer tikka please")
-    assert named(events, "tool_call")[0]["name"] == "search_restaurants"
+    assert [c["name"] for c in named(events, "tool_call")] == ["view_cart", "search_restaurants"]
     assert done(events)["outcome"] == "replied" and len(llm.calls) == 2
 
 
@@ -276,3 +277,27 @@ async def test_vague_without_history_has_no_usual(client: AsyncClient, seeded: A
         u=u.user_id,
     )
     assert rows == []
+
+
+async def test_the_usual_starts_from_an_empty_cart(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await make_user(client)
+    d = await dish(seeded)
+    other = await dish(seeded, skip=1)
+    await order(client, u.headers, [(d.id, 1)])
+    await deliver(seeded)
+    r = await client.post("/api/cart/items", headers=u.headers, json={"dish_id": other.id})
+    assert r.status_code == 200
+
+    genie = Genie(ScriptedLLM([]), InMemorySaver())
+    asked = await run(genie, u, "t", "the usual please")
+    text = "".join(x["text"] for x in named(asked, "token"))
+    assert text.startswith(f"I cleared 1 × {other.name} left in your cart from before.")
+
+    # Something lands in the cart between the question and the yes: the usual removes it.
+    r = await client.post("/api/cart/items", headers=u.headers, json={"dish_id": other.id})
+    assert r.status_code == 200
+    previewed = await run(genie, u, "t", "yes")
+    confirm = named(previewed, "confirmation_required")[0]
+    assert [(it["dish_id"], it["quantity"]) for it in confirm["items"]] == [(d.id, 1)]

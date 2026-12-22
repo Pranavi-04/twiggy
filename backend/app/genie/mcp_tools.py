@@ -115,12 +115,25 @@ def simplify_schema(schema: Any) -> Any:
     return out
 
 
+def _num(v: Any) -> float | None:
+    """A number the model wrote (it may send "300"), or None."""
+    if isinstance(v, bool):
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def inject(name: str, args: dict[str, Any], c: SessionConstraints) -> dict[str, Any]:
     """Add the chat's constraints to a tool call the model wrote. Diet and allergens only ever
-    tighten. The order total is the limit the user last stated: a model that remembers an
-    older "under 500" cannot hold a newer "under 1k" to it."""
+    tighten, on every call that checks food (preview_order rechecks every cart line). Stated
+    limits are a ceiling the model cannot loosen: a search may be stricter than the user's
+    budget, time or spice, never looser, and never includes unsafe dishes. The order total is
+    the limit the user last stated: a model that remembers an older "under 500" cannot hold a
+    newer "under 1k" to it."""
     args = dict(args)
-    if name in ("search_restaurants", "get_menu", "add_to_cart"):
+    if name in ("search_restaurants", "get_menu", "add_to_cart", "preview_order"):
         stated = args.get("exclude_allergens") or []
         if isinstance(stated, str):
             stated = [stated]
@@ -131,14 +144,29 @@ def inject(name: str, args: dict[str, Any], c: SessionConstraints) -> dict[str, 
         if diet:
             args["diet"] = diet
     if name == "search_restaurants":
-        if c.max_eta_min and not args.get("max_eta_min"):
-            args["max_eta_min"] = c.max_eta_min
-        if c.spice_min is not None and args.get("spice_min") is None:
-            args["spice_min"] = c.spice_min
-        if c.spice_max is not None and args.get("spice_max") is None:
-            args["spice_max"] = c.spice_max
-        if c.max_total and not args.get("max_price"):
-            args["max_price"] = c.max_total  # one dish can never cost more than the whole order
+        if c.max_eta_min:
+            eta = _num(args.get("max_eta_min"))
+            if eta is None or eta <= 0 or eta > c.max_eta_min:
+                args["max_eta_min"] = c.max_eta_min
+        if c.spice_min is not None:
+            lo = _num(args.get("spice_min"))
+            if lo is None or lo < c.spice_min:
+                args["spice_min"] = c.spice_min
+        if c.spice_max is not None:
+            hi = _num(args.get("spice_max"))
+            if hi is None or hi > c.spice_max:
+                args["spice_max"] = c.spice_max
+        if c.max_total:  # one dish can never cost more than the whole order
+            price = _num(args.get("max_price"))
+            if price is None or price <= 0 or price > c.max_total:
+                args["max_price"] = c.max_total
+        if args.get("include_unsafe"):
+            args["include_unsafe"] = False
+    if name == "get_menu" and "only_safe_for_me" in args and not args["only_safe_for_me"]:
+        args["only_safe_for_me"] = True
+    if name == "add_to_cart" and args.get("replace_cart"):
+        # Emptying another restaurant's cart is the user's decision: Genie asks them.
+        args["replace_cart"] = False
     if name == "preview_order" and c.max_total:
         args["max_total"] = c.max_total
     return args

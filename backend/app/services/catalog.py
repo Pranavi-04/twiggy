@@ -276,13 +276,14 @@ class _Cand:
     score: float = 0.0
 
 
-def _restrictions(ctx: UserContext, diet: str | None, extra: list[str]) -> Restrictions:
+def restrictions_for(ctx: UserContext, diet: str | None, extra: list[str]) -> Restrictions:
+    """The profile's restrictions tightened by a diet and allergens stated for one call."""
     known, custom = parse_allergens(extra)
     return ctx.restrictions.tightened(diet=diet, allergens=known, custom=custom)
 
 
 async def search(session: AsyncSession, ctx: UserContext, p: SearchParams) -> SearchResult:
-    restr = _restrictions(ctx, p.diet, p.exclude_allergens)
+    restr = restrictions_for(ctx, p.diet, p.exclude_allergens)
     rows = (
         await session.execute(
             select(Dish, Restaurant)
@@ -435,7 +436,7 @@ async def menu(
     exclude_allergens: list[str] | None = None,
 ) -> MenuOut:
     r = await get_restaurant(session, restaurant_id)
-    restr = _restrictions(ctx, diet, exclude_allergens or [])
+    restr = restrictions_for(ctx, diet, exclude_allergens or [])
     dishes = (
         await session.scalars(select(Dish).where(Dish.restaurant_id == r.id).order_by(Dish.id))
     ).all()
