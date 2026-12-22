@@ -37,7 +37,14 @@ from langgraph.types import Command, interrupt
 from app.genie.constraints import SessionConstraints, extract_constraints
 from app.genie.llm import LLM, Message
 from app.genie.mcp_tools import LLM_TOOLS, ToolResult, for_llm, inject
-from app.genie.vague import edits_cart, is_vague, is_vague_edit, wants_to_add, wants_usual
+from app.genie.vague import (
+    edits_cart,
+    is_vague,
+    is_vague_edit,
+    starts_new_order,
+    wants_to_add,
+    wants_usual,
+)
 
 HIGH_VALUE_RUPEES = 2000
 RETRY_PREVIEW_CODES = frozenset({"CONFIRMATION_EXPIRED", "CART_CHANGED", "PRICE_CHANGED"})
@@ -377,7 +384,7 @@ def confirmation_payload(p: dict[str, Any], stage: str) -> dict[str, Any]:
 # --- Nodes ----------------------------------------------------------------------------------
 
 
-def is_new_request(state: GenieState) -> bool:
+def is_new_request(state: GenieState, text: str = "") -> bool:
     """Decided in code, never by the model. A message edits the current order when a preview
     is pending, when this request already built a cart (a dish added, then a question or a
     stop), or when it answers Genie's own question about that order (the usual, "what to
@@ -385,17 +392,21 @@ def is_new_request(state: GenieState) -> bool:
     after an order was placed, declined or refused, or after a turn that ended without a cart
     of its own (an empty search, the model's question)."""
     prev = state.get("outcome")
-    if prev in _AWAITING or state.get("order_open"):
-        return False
     answering = state.get("offered_usual") or state.get("offered_replace")
-    return not (prev == "asked_question" and answering)
+    if prev == "asked_question" and answering:
+        return False
+    if prev in _AWAITING or state.get("order_open"):
+        # "want something tangy" asks for a new order even with a preview open; "make it
+        # two", "add a coke", "order it" still edit it.
+        return starts_new_order(text)
+    return True
 
 
 def node_extract_constraints(state: GenieState) -> dict[str, Any]:
     last = next(
         (m["content"] for m in reversed(state.get("messages", [])) if m["role"] == "user"), ""
     )
-    new = is_new_request(state)
+    new = is_new_request(state, str(last))
     current = SessionConstraints.from_dict(state.get("constraints"))
     if new:  # an earlier order's budget, time and spice do not carry over; diet and allergens do
         current = current.for_next_order()

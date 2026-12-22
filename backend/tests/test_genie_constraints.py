@@ -343,3 +343,32 @@ def test_additive_wording(text: str, adds: bool) -> None:
 )
 def test_cart_edit_wording(text: str, edits: bool) -> None:
     assert edits_cart(text) is edits
+
+
+@pytest.mark.parametrize(
+    ("text", "new"),
+    [
+        ("want something tangy under 300", True),
+        ("i want a masala dosa", True),
+        ("actually, get me some biryani", True),
+        ("order kadai paneer from masala kitchen", True),
+        ("craving chaat", True),
+        ("I would like to have paneer tikka", True),
+        ("order it", False),
+        ("i want that", False),
+        ("want two", False),
+        ("want 2", False),
+        ("i want the same", False),
+        ("want a coke as well", False),
+        ("also get me a lassi", False),
+        ("want paneer instead of the naan", False),
+        ("make it two", False),
+        ("remove the naan", False),
+        ("change", False),
+        ("cheaper please", False),
+    ],
+)
+def test_starts_new_order(text: str, new: bool) -> None:
+    from app.genie.vague import starts_new_order
+
+    assert starts_new_order(text) is new

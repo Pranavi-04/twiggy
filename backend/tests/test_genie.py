@@ -501,11 +501,14 @@ async def test_live_chat_replay(client: AsyncClient, seeded: AsyncEngine) -> Non
         tool("preview_order", max_total=500),
         *[tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True) for _ in range(5)],
     ]
+    # "order X" opens a new order even with a preview pending: the Chole Bhature is cleared
+    # first (and said so), so the Kadai Paneer is never mixed into the old order.
     t6 = await run(genie, u, "t", "order kadai paneer from masala kitchen")
     assert done(t6)["outcome"] == "awaiting_confirmation"
+    assert text_of(t6).startswith("I cleared 1 × Chole Bhature")
     confirm = named(t6, "confirmation_required")[-1]
-    assert {it["dish_id"]: it["quantity"] for it in confirm["items"]} == {CHOLE: 1, KADAI: 1}
-    assert await cart_of(client, u) == {CHOLE: 1, KADAI: 1}
+    assert {it["dish_id"]: it["quantity"] for it in confirm["items"]} == {KADAI: 1}
+    assert await cart_of(client, u) == {KADAI: 1}
     assert len(await orders_of(seeded, u)) == 1
 
 
@@ -531,7 +534,8 @@ async def test_a_looping_model_is_stopped_with_the_real_reason(
         tool("preview_order", max_total=500),
         *[tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True) for _ in range(5)],
     ]
-    events = await run(genie, u, "t", "order kadai paneer from masala kitchen")
+    # "...too" adds to the open order, so the ₹500 limit stays in force for this turn.
+    events = await run(genie, u, "t", "add kadai paneer from masala kitchen too")
 
     calls = named(events, "tool_call")
     assert [c["name"] for c in calls] == [

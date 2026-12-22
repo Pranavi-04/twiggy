@@ -101,3 +101,51 @@ _CART_EDIT = re.compile(
 def edits_cart(text: str) -> bool:
     """True when the message edits the existing cart ("make it two", "remove the naan")."""
     return bool(_CART_EDIT.search(text))
+
+
+# A message that opens like a fresh order ("want something tangy", "get me a dosa", "order
+# kadai paneer from X") starts a new request even while a preview is pending. Not when it
+# points back at the current order ("order it", "want two", "i want that") or edits it.
+_NEW_ORDER_OPENER = re.compile(
+    r"^\s*(?:(?:ok(?:ay)?|no|nah|hmm+|actually|now|then|instead)[,!.\s]+)*"
+    r"(?:i\s+)?(?:(?:really\s+)?(?:want|wanna|need|would like|'d like|feel like)"
+    r"(?:\s+to\s+(?:have|eat|order|get))?"
+    r"|get me|order|show me|find me|bring me|craving|i'?m craving|in the mood for|how about)"
+    r"\s+(\S+)",
+    re.I,
+)
+_POINTS_BACK = frozenset(
+    {
+        "it",
+        "this",
+        "that",
+        "them",
+        "these",
+        "those",
+        "now",
+        "same",
+        "the",
+        "more",
+        "another",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "to",
+        "it.",
+        "it!",
+    }
+)
+
+
+def starts_new_order(text: str) -> bool:
+    """True when the message asks for a new order rather than editing the pending one."""
+    m = _NEW_ORDER_OPENER.search(text)
+    if not m:
+        return False
+    first = m.group(1).lower().strip(".,!?")
+    if first in _POINTS_BACK or first.isdigit():
+        return False
+    edit = re.search(r"\binstead of\b", text, re.I) or wants_to_add(text) or edits_cart(text)
+    return not edit
