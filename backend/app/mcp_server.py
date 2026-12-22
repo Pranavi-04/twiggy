@@ -1,4 +1,5 @@
-"""The MCP server: eight tools over Streamable HTTP at /mcp, for any MCP client.
+"""The MCP server: the eight contract tools plus a read-only get_order_history, over
+Streamable HTTP at /mcp, for any MCP client.
 
 Every tool calls the same guarded services as the REST API, so an outside client gets exactly
 the checks the web app gets. The caller is resolved from the bearer token; a missing or bad
@@ -38,8 +39,9 @@ from app.schemas_commerce import (
     PreviewOut,
     SearchParams,
     SearchResult,
+    UsualsOut,
 )
-from app.services import accounts, cart, catalog, orders
+from app.services import accounts, cart, catalog, orders, usuals
 from app.services.context import UserContext, load_context
 
 SCOPE = "twiggy"
@@ -58,14 +60,19 @@ Rules the server enforces (you cannot turn them off, so do not try):
 
 How to order:
 1. If the request is too vague to pick food ("something nice"), ask one short question first.
+   For "the usual" or "like last time", call get_order_history and offer the top usual.
 2. search_restaurants, then get_menu if needed, then add_to_cart. If the user gave a budget
    ("under 300"), keep the cart within it.
 3. preview_order (pass max_total when the user gave a budget). Show the user the items, total
    and ETA, and ask them to confirm.
 4. Call place_order only after the user says yes to that preview, in their own words.
-   If requires_high_value_ack is true (total above ₹2,000), ask a second time, naming the
-   amount, and pass high_value_ack=true only after a second yes. If over_budget is true, tell
-   the user and pass over_budget_ack=true only if they agree.
+   Totals above ₹2,000 (requires_high_value_ack=true) need a second yes, and the server
+   enforces it as a handshake: the first place_order for that confirmation_id is always
+   refused with HIGH_VALUE_ACK_REQUIRED, even if high_value_ack=true was sent. Then ask the
+   user a second time, naming the total, and only after a second yes call place_order again
+   with the same confirmation_id and high_value_ack=true. Over the profile budget
+   (over_budget=true) works the same way with OVER_BUDGET_ACK_REQUIRED and over_budget_ack:
+   tell the user and retry only if they agree. If both apply, they come one after the other.
 5. If nothing safe matches, say so and offer the closest safe alternative. Never order food the
    user cannot eat, even if they ask for it by name.
 
@@ -335,8 +342,10 @@ async def preview_order(
 
     Show the user the items, total and eta_min and ask them to confirm. The confirmation_id
     expires in 5 minutes, works once, and only for this exact cart.
-    requires_high_value_ack=true (total above ₹2,000) means ask the user a second time.
-    over_budget=true means the total is above the profile's budget: tell the user.
+    requires_high_value_ack=true (total above ₹2,000) means the user must confirm twice:
+    place_order will refuse once with HIGH_VALUE_ACK_REQUIRED before it accepts
+    high_value_ack=true. over_budget=true means the total is above the profile's budget: tell
+    the user (place_order refuses once with OVER_BUDGET_ACK_REQUIRED the same way).
     Errors: CART_EMPTY, RESTAURANT_CLOSED, DISH_UNAVAILABLE, PRICE_CHANGED (cart repriced; show
     it again), OVER_MAX_TOTAL, ALLERGEN_CONFLICT / DIET_CONFLICT (the profile changed).
     """
@@ -354,14 +363,28 @@ async def place_order(
     ],
     high_value_ack: Annotated[
         bool,
-        Field(description="True only after the user confirmed a total above ₹2,000 twice."),
+        Field(
+            description="True only after the user confirmed a total above ₹2,000 twice. "
+            "Accepted only after this confirmation_id got HIGH_VALUE_ACK_REQUIRED once."
+        ),
     ] = False,
     over_budget_ack: Annotated[
-        bool, Field(description="True only after the user agreed to go over their budget.")
+        bool,
+        Field(
+            description="True only after the user agreed to go over their budget. Accepted "
+            "only after this confirmation_id got OVER_BUDGET_ACK_REQUIRED once."
+        ),
     ] = False,
 ) -> Annotated[CallToolResult, OrderOut]:
     """Place the order the user just confirmed. Call only after the user said yes to the
     preview. Never invent or reuse a confirmation id.
+
+    Second confirmation handshake: for a total above ₹2,000 the first call with a
+    confirmation_id is always refused with HIGH_VALUE_ACK_REQUIRED (even with
+    high_value_ack=true). Ask the user again, naming the total; only after a second yes call
+    again with the same confirmation_id and high_value_ack=true. Over the profile budget works
+    the same way with OVER_BUDGET_ACK_REQUIRED and over_budget_ack. These refusals do not use
+    up the confirmation id.
 
     Errors: CONFIRMATION_INVALID, CONFIRMATION_EXPIRED, CONFIRMATION_USED, CART_CHANGED
     (preview again), HIGH_VALUE_ACK_REQUIRED, OVER_BUDGET_ACK_REQUIRED, RESTAURANT_CLOSED,
@@ -376,7 +399,7 @@ async def place_order(
         )
         return await orders.place(session, ctx, body)
 
-    return await _run(op)
+    return await _run(op, commit_on=orders.CHALLENGE_CODES)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -390,6 +413,25 @@ async def track_order(
 
     async def op(session: AsyncSession, ctx: UserContext) -> BaseModel:
         return await orders.track(session, ctx, order_id)
+
+    return await _run(op)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_order_history() -> Annotated[CallToolResult, UsualsOut]:
+    """The user's usuals: up to 3 repeat orders (same restaurant and dishes) from their
+    delivered orders, most ordered first, with times_ordered and last_ordered.
+
+    Use it when the user asks for "the usual" or "like last time", or gives no dish or
+    cuisine: offer the top usual as your one question. Usuals with a dish that now breaks
+    the profile's diet or allergens are left out (hidden_unsafe counts them); the profile
+    always wins over history. Nothing is added to the cart: to order a usual, add its dishes
+    with add_to_cart and preview as usual. orderable_now=false means the restaurant is
+    closed or a dish is unavailable today.
+    """
+
+    async def op(session: AsyncSession, ctx: UserContext) -> BaseModel:
+        return await usuals.usuals(session, ctx)
 
     return await _run(op)
 

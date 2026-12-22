@@ -271,6 +271,79 @@ async def test_over_2000_needs_a_second_yes(make_user: MakeUser, seeded: AsyncEn
     assert (await u.tools.place_order(pv["confirmation_id"], high_value_ack=True)).ok
 
 
+async def test_an_ack_on_the_first_call_is_refused_then_accepted(
+    make_user: MakeUser, seeded: AsyncEngine
+) -> None:
+    """A client's model that sets high_value_ack on its very first place_order has not asked
+    the user twice. The server refuses once, telling it to ask, and only then accepts."""
+    u = await make_user()
+    cnf = await previewed(u, seeded, qty=10, min_rupees=210)
+
+    err = refused(await u.tools.place_order(cnf, high_value_ack=True), "HIGH_VALUE_ACK_REQUIRED")
+    assert "before the user was asked" in err["hint"] and "same confirmation_id" in err["hint"]
+    assert err["details"]["ack_sent_too_early"] is True
+    assert err["details"]["total"] > 2000 and err["details"]["confirmation_id"] == cnf
+    assert f"₹{err['details']['total']:,}" in err["hint"], "the hint names the total"
+    assert not (await fetch(seeded, "SELECT 1 FROM orders WHERE preview_id = :c", c=cnf))
+
+    placed = await u.tools.place_order(cnf, high_value_ack=True)
+    assert placed.ok and placed.data["total"] == err["details"]["total"]
+
+
+async def test_a_challenge_does_not_carry_over_to_a_new_preview(
+    make_user: MakeUser, seeded: AsyncEngine
+) -> None:
+    u = await make_user()
+    old = await previewed(u, seeded, qty=10, min_rupees=210)
+    refused(await u.tools.place_order(old), "HIGH_VALUE_ACK_REQUIRED")  # challenges `old` only
+
+    fresh = (await u.tools.preview_order()).data["confirmation_id"]
+    assert fresh != old
+    err = refused(await u.tools.place_order(fresh, high_value_ack=True), "HIGH_VALUE_ACK_REQUIRED")
+    assert err["details"]["ack_sent_too_early"] is True
+    assert (await u.tools.place_order(fresh, high_value_ack=True)).ok
+
+
+async def test_another_user_cannot_challenge_my_preview(
+    make_user: MakeUser, seeded: AsyncEngine
+) -> None:
+    a, b = await make_user(), await make_user()
+    cnf = await previewed(a, seeded, qty=10, min_rupees=210)
+
+    for acks in ({}, {"high_value_ack": True}):
+        refused(await b.tools.place_order(cnf, **acks), "CONFIRMATION_INVALID")
+    row = await first(
+        seeded, "SELECT high_value_challenged_at FROM order_previews WHERE id = :c", c=cnf
+    )
+    assert row.high_value_challenged_at is None, "B's attempts left no mark on A's preview"
+
+    refused(await a.tools.place_order(cnf, high_value_ack=True), "HIGH_VALUE_ACK_REQUIRED")
+    assert (await a.tools.place_order(cnf, high_value_ack=True)).ok
+
+
+async def test_over_budget_ack_on_the_first_call_is_refused_then_accepted(
+    make_user: MakeUser, seeded: AsyncEngine
+) -> None:
+    u = await make_user(budget=100)
+    cnf = await previewed(u, seeded, min_rupees=150)
+
+    err = refused(await u.tools.place_order(cnf, over_budget_ack=True), "OVER_BUDGET_ACK_REQUIRED")
+    assert "before the user agreed" in err["hint"] and err["details"]["budget"] == 100
+    assert (await u.tools.place_order(cnf, over_budget_ack=True)).ok
+
+
+async def test_high_value_and_over_budget_are_two_round_trips(
+    make_user: MakeUser, seeded: AsyncEngine
+) -> None:
+    u = await make_user(budget=400)
+    cnf = await previewed(u, seeded, qty=10, min_rupees=210)
+    both = {"high_value_ack": True, "over_budget_ack": True}
+
+    refused(await u.tools.place_order(cnf, **both), "HIGH_VALUE_ACK_REQUIRED")
+    refused(await u.tools.place_order(cnf, **both), "OVER_BUDGET_ACK_REQUIRED")
+    assert (await u.tools.place_order(cnf, **both)).ok
+
+
 async def test_at_2000_or_below_needs_no_second_yes(
     make_user: MakeUser, seeded: AsyncEngine
 ) -> None:

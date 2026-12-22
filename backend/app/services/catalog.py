@@ -462,3 +462,41 @@ async def safe_alternatives(
     ).all()
     safe = [d for d in dishes if not violations_for(d, restr)][:n]
     return [f"{d.id} {d.name} ({format_rupees(d.price_paise)})" for d in safe]
+
+
+# Words in dish and restaurant names that say nothing about the food.
+_GENERIC_NAME_WORDS = frozenset(
+    {
+        "large",
+        "regular",
+        "special",
+        "combo",
+        "co",
+        "corner",
+        "express",
+        "green",
+        "house",
+        "hub",
+        "junction",
+        "point",
+        "royal",
+        "urban",
+        "kitchen",
+        "cafe",
+        "dragon",
+        "darbar",
+        "desi",
+    }
+)
+
+
+async def food_vocabulary(session: AsyncSession) -> frozenset[str]:
+    """Stemmed words that name food in this catalogue: dish names, cuisines and restaurant
+    names, minus generic words. Used to tell a vague request ("something nice") from one
+    that names food ("paneer", "chinese", "Spice House")."""
+    words: set[str] = set()
+    for name in (await session.scalars(select(Dish.name))).all():
+        words |= set(tokens(name))
+    for r in (await session.execute(select(Restaurant.name, Restaurant.cuisine))).all():
+        words |= set(tokens(r.name)) | set(tokens(r.cuisine))
+    return frozenset(w for w in words if len(w) > 1 and not w.isdigit()) - _GENERIC_NAME_WORDS

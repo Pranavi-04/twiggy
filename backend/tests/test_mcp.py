@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from app.clock import clock
@@ -27,6 +28,7 @@ TOOLS = {
     "place_order",
     "track_order",
     "cancel_order",
+    "get_order_history",  # additive and read-only: the eight contract tools are unchanged
 }
 INIT = {
     "jsonrpc": "2.0",
@@ -70,7 +72,7 @@ async def test_tools_are_listed_with_schemas_and_annotations(client: AsyncClient
         assert t.input_schema["type"] == "object"
         assert t.output_schema, f"{t.name} has no output schema"
         assert t.annotations is not None
-    for name in ("search_restaurants", "get_menu", "view_cart", "track_order"):
+    for name in ("search_restaurants", "get_menu", "view_cart", "track_order", "get_order_history"):
         assert tools[name].annotations.read_only_hint is True  # type: ignore[union-attr]
     for name in ("place_order", "cancel_order"):
         assert tools[name].annotations.destructive_hint is True  # type: ignore[union-attr]
@@ -199,3 +201,49 @@ async def test_rest_routes_still_win_over_the_mount(client: AsyncClient) -> None
     assert (await client.get("/healthz")).json()["restaurants"] == 120
     r = await client.get("/api/me")
     assert r.status_code == 401 and r.json()["error"]["code"] == "AUTH_REQUIRED"
+
+
+async def test_high_value_handshake_spans_separate_connections(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    """The plain-client failure the evals found: high_value_ack=true on the very first
+    place_order. Each call below is its own MCP connection, as a stateless client makes them;
+    the challenge lives on the preview row, not in a session."""
+    token = await token_for(client)
+    async with seeded.connect() as conn:
+        dish_id = (
+            await conn.execute(
+                text(
+                    "SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id "
+                    "WHERE r.is_open AND r.city = 'Bengaluru' AND d.is_available "
+                    "AND d.allergens = '{}' AND d.price_paise >= 21000 ORDER BY d.id LIMIT 1"
+                )
+            )
+        ).scalar_one()
+    ok, _ = await call(token, "add_to_cart", dish_id=dish_id, quantity=10)
+    assert ok
+    ok, preview = await call(token, "preview_order")
+    assert (
+        ok
+        and preview["requires_high_value_ack"]
+        and "HIGH_VALUE_ACK_REQUIRED" in (preview["next_step"])
+    )
+    cnf = preview["confirmation_id"]
+
+    ok, body = await call(token, "place_order", confirmation_id=cnf, high_value_ack=True)
+    assert not ok and body["error"]["code"] == "HIGH_VALUE_ACK_REQUIRED"
+    assert "before the user was asked" in body["error"]["hint"]
+
+    async with mcp_client(token) as c:  # a brand-new connection
+        r = await c.call_tool("place_order", {"confirmation_id": cnf, "high_value_ack": True})
+    assert not r.is_error and r.structured_content["status"] == "PLACED"  # type: ignore[index]
+
+
+async def test_place_order_describes_the_handshake(client: AsyncClient) -> None:
+    token = await token_for(client)
+    async with mcp_client(token) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        instructions = c.instructions or ""
+    desc = tools["place_order"].description or ""
+    assert "handshake" in desc and "always refused" in desc
+    assert "HIGH_VALUE_ACK_REQUIRED" in instructions and "OVER_BUDGET_ACK_REQUIRED" in instructions

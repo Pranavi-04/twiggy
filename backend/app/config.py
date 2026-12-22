@@ -38,6 +38,12 @@ class Settings(BaseSettings):
     sim_speed: float = 60.0
     simulator_interval_seconds: float = 2.0
 
+    # Live order tracking (GET /api/orders/{id}/events). One LISTEN connection per process
+    # wakes the streams; they also re-read order_events every poll interval, so they keep
+    # working (more slowly) if the listener is down or disabled.
+    live_events_enabled: bool = True
+    order_events_poll_seconds: float = 10.0
+
     # Admin endpoints (toggle a restaurant open/closed for tests). Disabled when empty.
     admin_token: str = ""
 

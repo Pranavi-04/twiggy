@@ -207,6 +207,11 @@ class OrderPreview(Base):
     created_at: Mapped[datetime] = _now()
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When place_order first refused this preview for lack of the user's second yes (high
+    # value) or agreement (over budget). An ack is accepted only after that refusal reached
+    # the client, so a model cannot pre-set the ack on its first call.
+    high_value_challenged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    over_budget_challenged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Order(Base):

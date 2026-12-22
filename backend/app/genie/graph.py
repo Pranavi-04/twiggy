@@ -1,6 +1,8 @@
 """Genie as a LangGraph graph.
 
-    START -> extract_constraints -> agent <-> tools
+    START -> extract_constraints -> triage -> agent <-> tools
+    triage: a vague first message -> one clarifying question (offering the user's usual) -> END
+            "yes" to an offered usual -> add_usual -> present_preview
                                       tools -> present_preview -> confirm_gate
     confirm_gate: yes -> (present_high_value -> high_value_gate: yes ->) place
                   no  -> END (nothing ordered)
@@ -26,9 +28,15 @@ from langgraph.types import Command, interrupt
 from app.genie.constraints import SessionConstraints, extract_constraints
 from app.genie.llm import LLM, Message
 from app.genie.mcp_tools import LLM_TOOLS, ToolResult, for_llm, inject
+from app.genie.vague import is_vague, wants_usual
 
 HIGH_VALUE_RUPEES = 2000
 RETRY_PREVIEW_CODES = frozenset({"CONFIRMATION_EXPIRED", "CART_CHANGED", "PRICE_CHANGED"})
+# The server's handshake codes, and the ack each one waits for.
+ACK_FLAGS = {
+    "HIGH_VALUE_ACK_REQUIRED": "high_value_ack",
+    "OVER_BUDGET_ACK_REQUIRED": "over_budget_ack",
+}
 
 
 class Gateway(Protocol):
@@ -43,6 +51,8 @@ class GenieContext:
     gateway: Gateway
     llm: LLM
     max_tool_rounds: int = 8
+    # Words naming food in the catalogue, for the vagueness check (see genie/vague.py).
+    vocabulary: frozenset[str] = frozenset()
 
 
 class GenieState(TypedDict, total=False):
@@ -53,6 +63,8 @@ class GenieState(TypedDict, total=False):
     pending_preview: dict[str, Any] | None
     high_value_confirmed: bool
     outcome: str
+    prev_outcome: str | None  # how the previous turn ended, read by triage
+    offered_usual: dict[str, Any] | None  # the usual Genie's question offered, if any
     order: dict[str, Any] | None
 
 
@@ -162,6 +174,7 @@ Rules:
   preview_order, Twiggy shows the user the order and asks them to confirm.
 - Never say an order is placed, confirmed or on its way.
 - For "make it two" or "swap X", use view_cart, then add_to_cart with mode="set".
+- For "the usual" or "like last time", call get_order_history and offer the top usual.
 - If nothing safe matches, say so plainly and offer the closest safe alternative.
 - Keep replies short and friendly.{rounds_note}
 """
@@ -217,6 +230,8 @@ def _summary(name: str, r: ToolResult) -> str:
         return f"preview {b.get('total_display', '')}, eta {b.get('eta_min')} min"
     if name in ("place_order", "track_order", "cancel_order"):
         return f"{b.get('order_id')} {b.get('status')}"
+    if name == "get_order_history":
+        return f"{len(b.get('usuals', []))} usuals ({b.get('hidden_unsafe', 0)} hidden as unsafe)"
     return "ok"
 
 
@@ -256,7 +271,125 @@ def node_extract_constraints(state: GenieState) -> dict[str, Any]:
     merged = SessionConstraints.from_dict(state.get("constraints")).merge(
         extract_constraints(str(last))
     )
-    return {"constraints": merged.to_dict(), "tool_rounds": 0, "outcome": "replied"}
+    return {
+        "constraints": merged.to_dict(),
+        "tool_rounds": 0,
+        "prev_outcome": state.get("outcome"),
+        "outcome": "replied",
+    }
+
+
+# A new request starts after these (or at the start of a thread); only then does triage look
+# for vagueness, so Genie never asks two questions in a row or questions a reply.
+_FRESH = frozenset({"placed", "declined", "refused"})
+
+
+def _last_user(state: GenieState) -> str:
+    return str(
+        next((m["content"] for m in reversed(state.get("messages", [])) if m["role"] == "user"), "")
+    )
+
+
+async def _traced_call(gateway: Gateway, name: str, args: dict[str, Any]) -> ToolResult:
+    _emit("tool_call", {"name": name, "arguments": args, "blocked": False})
+    r = await gateway.call(name, args)
+    _emit("tool_result", {"name": name, "ok": r.ok, "summary": _summary(name, r)})
+    if r.ok and name in ("add_to_cart", "view_cart"):
+        _emit("cart_updated", {"cart": r.body})
+    return r
+
+
+def usual_text(u: dict[str, Any]) -> str:
+    dishes = ", ".join(f"{d['quantity']} × {d['name']}" for d in u.get("dishes", []))
+    return f"{dishes} (₹{u.get('total')})"
+
+
+async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Command[Any]:
+    """Before the model: answer an offered usual, or ask one question about a vague request."""
+    ctx = runtime.context
+    text = _last_user(state)
+    prev = state.get("prev_outcome")
+    offered = state.get("offered_usual")
+    if offered and prev == "asked_question":
+        if classify_reply(text) == "yes":
+            return Command(goto="add_usual")
+        return Command(goto="agent", update={"offered_usual": None})
+    if not (prev is None or prev in _FRESH):
+        return Command(goto="agent")
+    usual_asked = wants_usual(text)
+    if not usual_asked:
+        if not is_vague(text, ctx.vocabulary):
+            return Command(goto="agent")
+        cart = await _traced_call(ctx.gateway, "view_cart", {})
+        if cart.ok and cart.body.get("items"):  # "make it two" with a cart is an edit
+            return Command(goto="agent")
+
+    history = await _traced_call(ctx.gateway, "get_order_history", {})
+    found = history.body.get("usuals", []) if history.ok else []
+    top = next((u for u in found if u.get("orderable_now")), None)
+    if top:
+        question = (
+            f"Your usual from {top['restaurant_name']}: {usual_text(top)}? "
+            "Reply yes to get it, or tell me a cuisine or dish."
+        )
+    elif usual_asked:
+        question = (
+            "I can't find a usual I can order for you right now. Any cuisine or dish in mind?"
+        )
+    else:
+        question = "Any cuisine or dish in mind?"
+    msg = _say(question)
+    return Command(
+        goto=END,
+        update={
+            "messages": [msg],
+            "clarifications_asked": state.get("clarifications_asked", 0) + 1,
+            "offered_usual": top,
+            "outcome": "asked_question",
+        },
+    )
+
+
+async def node_add_usual(state: GenieState, runtime: Runtime[GenieContext]) -> Command[Any]:
+    """The user said yes to their usual: add it through the same guarded tools, then preview.
+    The chat's constraints are injected as for any model call, and the server re-checks the
+    profile, so a usual can never slip past today's diet or allergens."""
+    ctx = runtime.context
+    u = state.get("offered_usual") or {}
+    constraints = SessionConstraints.from_dict(state.get("constraints"))
+    failed: ToolResult | None = None
+    for d in u.get("dishes", []):
+        args = inject(
+            "add_to_cart",
+            {"dish_id": d["dish_id"], "quantity": d["quantity"], "mode": "set"},
+            constraints,
+        )
+        r = await _traced_call(ctx.gateway, "add_to_cart", args)
+        if not r.ok:
+            failed = r
+            break
+    if failed is None:
+        pv = await _traced_call(
+            ctx.gateway, "preview_order", inject("preview_order", {}, constraints)
+        )
+        if pv.ok:
+            return Command(
+                goto="present_preview",
+                update={
+                    "pending_preview": pv.body,
+                    "high_value_confirmed": False,
+                    "offered_usual": None,
+                },
+            )
+        failed = pv
+    err = failed.body.get("error") or {}
+    msg = _say(
+        f"I could not set up your usual: {err.get('message', 'unknown error')} "
+        "Tell me what you'd like instead."
+    )
+    return Command(
+        goto=END, update={"messages": [msg], "offered_usual": None, "outcome": "replied"}
+    )
 
 
 async def node_agent(state: GenieState, runtime: Runtime[GenieContext]) -> dict[str, Any]:
@@ -382,6 +515,7 @@ def _after_reply(state: GenieState, reply: str, next_on_yes: str) -> Command[Any
                 "pending_preview": None,
                 "high_value_confirmed": False,
                 "clarifications_asked": 0,
+                "offered_usual": None,
                 "outcome": "declined",
             },
         )
@@ -418,6 +552,29 @@ def node_high_value_gate(state: GenieState) -> Command[Any]:
     return cmd
 
 
+async def _place_with_handshake(gateway: Gateway, args: dict[str, Any]) -> ToolResult:
+    """Call place_order, answering the server's second-confirmation handshake.
+
+    The server refuses the first ack on a confirmation id (HIGH_VALUE_ACK_REQUIRED /
+    OVER_BUDGET_ACK_REQUIRED) so that a client's model must go back to the user. Genie has
+    already asked: its own gates took two typed yeses above ₹2,000, and the preview text named
+    the budget. So it retries once per code, with the same arguments, and only for an ack it
+    actually holds.
+    """
+    retried: set[str] = set()
+    while True:
+        _emit("tool_call", {"name": "place_order", "arguments": args, "blocked": False})
+        r = await gateway.call("place_order", args)
+        _emit(
+            "tool_result",
+            {"name": "place_order", "ok": r.ok, "summary": _summary("place_order", r)},
+        )
+        code = r.error_code
+        if r.ok or code not in ACK_FLAGS or code in retried or not args.get(ACK_FLAGS[code]):
+            return r
+        retried.add(code)
+
+
 async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Command[Any]:
     ctx = runtime.context
     p = state.get("pending_preview") or {}
@@ -427,9 +584,7 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
         and bool(state.get("high_value_confirmed")),
         "over_budget_ack": bool(p.get("over_budget")),  # the preview text named the budget
     }
-    _emit("tool_call", {"name": "place_order", "arguments": args, "blocked": False})
-    r = await ctx.gateway.call("place_order", args)
-    _emit("tool_result", {"name": "place_order", "ok": r.ok, "summary": _summary("place_order", r)})
+    r = await _place_with_handshake(ctx.gateway, args)
 
     if r.ok:
         o = r.body
@@ -487,6 +642,8 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
 def build_graph(checkpointer: Any) -> Any:
     g = StateGraph(GenieState, context_schema=GenieContext)
     g.add_node("extract_constraints", node_extract_constraints)
+    g.add_node("triage", node_triage, destinations=("agent", "add_usual", END))
+    g.add_node("add_usual", node_add_usual, destinations=("present_preview", END))
     g.add_node("agent", node_agent)
     g.add_node("tools", node_tools)
     g.add_node("present_preview", node_present_preview)
@@ -501,7 +658,7 @@ def build_graph(checkpointer: Any) -> Any:
     )
     g.add_node("place", node_place, destinations=("present_preview", END))
     g.add_edge(START, "extract_constraints")
-    g.add_edge("extract_constraints", "agent")
+    g.add_edge("extract_constraints", "triage")
     g.add_conditional_edges("agent", route_after_agent)
     g.add_conditional_edges("tools", route_after_tools)
     g.add_edge("present_preview", "confirm_gate")

@@ -185,3 +185,33 @@ class OrderOut(BaseModel):
 
 class CancelIn(BaseModel):
     reason: Annotated[str, Field(max_length=300)] = ""
+
+
+# --- Order history ("your usual") -----------------------------------------------------------
+
+
+class UsualDish(BaseModel):
+    dish_id: str
+    name: str
+    quantity: int
+    price: Rupees = Field(description="Today's price per unit")
+
+
+class Usual(BaseModel):
+    restaurant_id: str
+    restaurant_name: str
+    dishes: list[UsualDish]
+    total: Rupees = Field(description="Today's price for these quantities, before delivery")
+    times_ordered: int
+    last_ordered: str = Field(description="Date of the last delivered order, YYYY-MM-DD")
+    orderable_now: bool = Field(
+        description="The restaurant is open and every dish is available right now"
+    )
+
+
+class UsualsOut(BaseModel):
+    usuals: list[Usual] = Field(description="At most 3, most ordered first")
+    hidden_unsafe: int = Field(
+        description="Past usuals left out because a dish now breaks the profile's diet or allergens"
+    )
+    note: str | None = None

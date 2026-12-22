@@ -25,6 +25,7 @@ LLM_TOOLS = (
     "preview_order",
     "track_order",
     "cancel_order",
+    "get_order_history",
 )
 GRAPH_ONLY = frozenset({"place_order"})
 

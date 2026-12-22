@@ -17,8 +17,9 @@ from app.schemas_commerce import (
     PreviewOut,
     SearchParams,
     SearchResult,
+    UsualsOut,
 )
-from app.services import cart, catalog, orders
+from app.services import cart, catalog, orders, usuals
 
 router = APIRouter()
 
@@ -85,7 +86,12 @@ async def preview_order(body: PreviewIn, ctx: Ctx, session: Session) -> PreviewO
 
 @router.post("/orders", tags=["orders"], status_code=status.HTTP_201_CREATED)
 async def place_order(body: PlaceIn, ctx: Ctx, session: Session) -> OrderOut:
-    out = await orders.place(session, ctx, body)
+    try:
+        out = await orders.place(session, ctx, body)
+    except AppError as exc:
+        if exc.code in orders.CHALLENGE_CODES:
+            await session.commit()  # keep the challenge: the next ack on this id then counts
+        raise
     await session.commit()
     return out
 
@@ -98,6 +104,13 @@ async def list_orders(ctx: Ctx, session: Session) -> list[OrderOut]:
 @router.get("/orders/latest", tags=["orders"])
 async def latest_order(ctx: Ctx, session: Session) -> OrderOut:
     return await orders.track(session, ctx, None)
+
+
+@router.get("/orders/usuals", tags=["orders"])
+async def order_usuals(ctx: Ctx, session: Session) -> UsualsOut:
+    """The user's top 3 repeat orders (delivered only), filtered by today's diet and
+    allergens."""
+    return await usuals.usuals(session, ctx)
 
 
 @router.get("/orders/{order_id}", tags=["orders"])

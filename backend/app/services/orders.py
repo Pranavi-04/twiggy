@@ -151,14 +151,18 @@ async def preview(
     steps = ["Show the items and total to the user and ask them to confirm."]
     if high_value:
         steps.append(
-            f"The total is above {format_rupees(HIGH_VALUE_PAISE)}: ask a second, "
-            "explicit confirmation of the amount and pass high_value_ack=true."
+            f"The total is above {format_rupees(HIGH_VALUE_PAISE)}, so it needs a second, "
+            "explicit confirmation of the amount. After the user's first yes, call place_order; "
+            "it answers HIGH_VALUE_ACK_REQUIRED. Then ask the user again, naming the total, and "
+            "only after a second yes call place_order with high_value_ack=true. An ack sent "
+            "before that refusal is not accepted."
         )
     if over_budget:
         assert ctx.budget_paise is not None
         steps.append(
             f"The total is above the user's budget of "
-            f"{format_rupees(ctx.budget_paise)}: get their agreement and pass "
+            f"{format_rupees(ctx.budget_paise)}: place_order answers OVER_BUDGET_ACK_REQUIRED "
+            "first; tell the user and only if they agree call it again with "
             "over_budget_ack=true."
         )
     steps.append(
@@ -192,6 +196,75 @@ def _invalid() -> AppError:
         "This confirmation id is not valid.",
         status=404,
         hint="Call preview_order to get a confirmation id; never make one up.",
+    )
+
+
+# Refusals that record a challenge on the preview: callers commit the session on these codes.
+CHALLENGE_CODES = frozenset({"HIGH_VALUE_ACK_REQUIRED", "OVER_BUDGET_ACK_REQUIRED"})
+
+
+def _challenge_high_value(pv: OrderPreview, cnf: str, *, early: bool, now: datetime) -> AppError:
+    total = format_rupees(pv.total_paise)
+    limit = format_rupees(HIGH_VALUE_PAISE)
+    if pv.high_value_challenged_at is None:
+        pv.high_value_challenged_at = now
+    if early:
+        hint = (
+            f"high_value_ack was sent before the user was asked. Ask the user, naming the "
+            f"total {total} (above {limit}), whether to place it; only if they say yes again, "
+            f"call place_order with the same confirmation_id and high_value_ack=true."
+        )
+    else:
+        hint = (
+            f"Ask the user to confirm the amount {total} a second time; only if they say yes "
+            f"again, call place_order with the same confirmation_id and high_value_ack=true."
+        )
+    return AppError(
+        "HIGH_VALUE_ACK_REQUIRED",
+        f"The total {total} is above {limit} and needs a second confirmation from the user.",
+        status=409,
+        hint=hint,
+        details={
+            "confirmation_id": cnf,
+            "total": pv.total_paise // 100,
+            "total_display": total,
+            "threshold": HIGH_VALUE_PAISE // 100,
+            "ack_sent_too_early": early,
+        },
+    )
+
+
+def _challenge_over_budget(
+    pv: OrderPreview, cnf: str, ctx: UserContext, *, early: bool, now: datetime
+) -> AppError:
+    total = format_rupees(pv.total_paise)
+    budget = None if ctx.budget_paise is None else format_rupees(ctx.budget_paise)
+    over = f"above the user's budget of {budget}" if budget else "above the user's budget"
+    if pv.over_budget_challenged_at is None:
+        pv.over_budget_challenged_at = now
+    if early:
+        hint = (
+            f"over_budget_ack was sent before the user agreed. Tell the user the total {total} "
+            f"is {over} and ask whether to go ahead; only if they agree, call place_order with "
+            f"the same confirmation_id and over_budget_ack=true. Or reduce the cart."
+        )
+    else:
+        hint = (
+            f"Tell the user the total {total} is {over}; only if they agree, call place_order "
+            f"with the same confirmation_id and over_budget_ack=true. Or reduce the cart."
+        )
+    return AppError(
+        "OVER_BUDGET_ACK_REQUIRED",
+        f"The total {total} is {over}.",
+        status=409,
+        hint=hint,
+        details={
+            "confirmation_id": cnf,
+            "total": pv.total_paise // 100,
+            "total_display": total,
+            "budget": None if ctx.budget_paise is None else ctx.budget_paise // 100,
+            "ack_sent_too_early": early,
+        },
     )
 
 
@@ -232,23 +305,13 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
             status=409,
             hint="Call preview_order again and confirm the new cart with the user.",
         )
-    if pv.high_value and not body.high_value_ack:
-        raise AppError(
-            "HIGH_VALUE_ACK_REQUIRED",
-            f"The total {format_rupees(pv.total_paise)} is above "
-            f"{format_rupees(HIGH_VALUE_PAISE)} and needs a second confirmation.",
-            status=409,
-            hint="Ask the user to confirm the amount again; if they agree, retry with "
-            "high_value_ack=true.",
-        )
-    if pv.over_budget and not body.over_budget_ack:
-        raise AppError(
-            "OVER_BUDGET_ACK_REQUIRED",
-            f"The total {format_rupees(pv.total_paise)} is above the user's budget.",
-            status=409,
-            hint="Tell the user it is over budget; if they agree, retry with "
-            "over_budget_ack=true, or reduce the cart.",
-        )
+    # The second-confirmation handshake. An ack counts only after this preview was refused
+    # once for lacking it: that refusal is what makes the client's model ask the user again.
+    # The caller commits the challenge timestamp even though the call fails (commit_on).
+    if pv.high_value and (not body.high_value_ack or pv.high_value_challenged_at is None):
+        raise _challenge_high_value(pv, cnf, early=body.high_value_ack, now=now)
+    if pv.over_budget and (not body.over_budget_ack or pv.over_budget_challenged_at is None):
+        raise _challenge_over_budget(pv, cnf, ctx, early=body.over_budget_ack, now=now)
     r = await session.get(Restaurant, pv.restaurant_id)
     assert r is not None
     if not restaurant_is_open(r):

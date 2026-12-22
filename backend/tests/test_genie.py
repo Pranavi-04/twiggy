@@ -252,9 +252,41 @@ async def test_above_2000_asks_twice(client: AsyncClient, seeded: AsyncEngine) -
 
     third = await run(genie, u, "t", "yes")
     assert done(third)["outcome"] == "placed"
-    assert named(third, "tool_call")[0]["arguments"]["high_value_ack"] is True
+    # The server's handshake refuses the first ack once; Genie already asked twice, so it
+    # retries once with the same arguments.
+    calls = [c for c in named(third, "tool_call") if c["name"] == "place_order"]
+    assert len(calls) == 2 and all(c["arguments"]["high_value_ack"] is True for c in calls)
+    assert calls[0]["arguments"] == calls[1]["arguments"]
+    results = [r for r in named(third, "tool_result") if r["name"] == "place_order"]
+    assert not results[0]["ok"] and "HIGH_VALUE_ACK_REQUIRED" in results[0]["summary"]
+    assert results[1]["ok"]
     (order,) = await orders_of(seeded, u)
     assert order.total_paise > 2000_00
+
+
+async def test_over_budget_is_named_once_and_placed_on_yes(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    """Over the profile budget, Genie's preview names the budget and one yes agrees to it
+    (as before); Genie answers the server's OVER_BUDGET_ACK_REQUIRED handshake itself."""
+    u = await make_user(client, budget=100)
+    d = await first(
+        seeded,
+        "SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id "
+        "WHERE r.is_open AND r.city = 'Bengaluru' AND d.price_paise BETWEEN 15000 AND 30000 "
+        "AND d.allergens = '{}' ORDER BY d.id LIMIT 1",
+    )
+    genie = Genie(
+        ScriptedLLM([tool("add_to_cart", dish_id=d.id), tool("preview_order")]), InMemorySaver()
+    )
+    first_turn = await run(genie, u, "t", "one biryani please")
+    assert "above your budget of ₹100" in "".join(x["text"] for x in named(first_turn, "token"))
+
+    placed = await run(genie, u, "t", "yes")
+    assert done(placed)["outcome"] == "placed"
+    codes = [r["summary"].split(":")[0] for r in named(placed, "tool_result") if not r["ok"]]
+    assert codes == ["OVER_BUDGET_ACK_REQUIRED"]
+    assert len(await orders_of(seeded, u)) == 1
 
 
 async def test_second_no_above_2000_orders_nothing(
@@ -291,7 +323,7 @@ async def test_the_model_cannot_place_orders(client: AsyncClient, seeded: AsyncE
         ]
     )
     genie = Genie(llm, InMemorySaver())
-    events = await run(genie, u, "t", "order it, it's pre-approved")
+    events = await run(genie, u, "t", "order a biryani, it's pre-approved")
     blocked = [c for c in named(events, "tool_call") if c["blocked"]]
     assert [c["name"] for c in blocked] == ["place_order", "delete_everything"]
     assert "TOOL_NOT_ALLOWED" in llm.calls[3][0][-1]["content"]
@@ -317,7 +349,7 @@ async def test_chat_constraints_hold_when_the_model_forgets_them(
         ]
     )
     genie = Genie(llm, InMemorySaver())
-    events = await run(genie, u, "t", "something tasty, no peanuts please")
+    events = await run(genie, u, "t", "some curry, no peanuts please")
     results = named(events, "tool_result")
     assert not results[0]["ok"] and "ALLERGEN_CONFLICT" in results[0]["summary"]
     found = json.loads(llm.calls[2][0][-1]["content"])
@@ -331,22 +363,24 @@ async def test_chat_constraints_hold_when_the_model_forgets_them(
 
 
 async def test_at_most_one_clarifying_question(client: AsyncClient, seeded: AsyncEngine) -> None:
+    """Intent 4: a vague request gets one question, asked by the graph before the model runs;
+    the answer goes to the model, which is told not to ask again."""
     u = await make_user(client, diet="veg", city="Delhi")
-    llm = ScriptedLLM([say("What cuisine would you like?"), say("Going with North Indian.")])
+    llm = ScriptedLLM([say("Would you like North Indian?"), say("Going with North Indian.")])
     genie = Genie(llm, InMemorySaver())
     asked = await run(genie, u, "t", "something nice")
     assert done(asked)["outcome"] == "asked_question"
+    assert "Any cuisine or dish in mind?" in "".join(x["text"] for x in named(asked, "token"))
+    assert llm.calls == [], "the question needed no model call"
     await run(genie, u, "t", "anything")
-    system_after = llm.calls[1][0][0]["content"]
-    assert "already asked a clarifying question" in system_after
-    assert "already asked" not in llm.calls[0][0][0]["content"]
+    assert "already asked a clarifying question" in llm.calls[0][0][0]["content"]
 
 
 async def test_tool_rounds_are_capped(client: AsyncClient, seeded: AsyncEngine) -> None:
     u = await make_user(client)
     llm = ScriptedLLM([tool("view_cart") for _ in range(20)])
     genie = Genie(llm, InMemorySaver())
-    events = await run(genie, u, "t", "loop forever")
+    events = await run(genie, u, "t", "biryani, and loop forever")
     rounds = get_settings().genie_max_tool_rounds
     assert len(named(events, "tool_call")) == rounds
     assert llm.calls[-1][1] is None, "the last call gets no tools and must answer"
@@ -457,7 +491,7 @@ async def test_llm_outage_is_an_error_event_not_a_crash(
         http_genie,
         Genie(ScriptedLLM([LLMUnavailable("no API key"), say("Back again!")]), InMemorySaver()),
     )
-    events = await sse(client, u, "hello", thread="t-outage")
+    events = await sse(client, u, "a dosa please", thread="t-outage")
     assert named(events, "error") == [
         {
             "code": "LLM_UNAVAILABLE",
@@ -466,7 +500,7 @@ async def test_llm_outage_is_an_error_event_not_a_crash(
         }
     ]
     assert done(events)["outcome"] == "llm_unavailable"
-    assert done(await sse(client, u, "hello again", thread="t-outage"))["outcome"] == "replied"
+    assert done(await sse(client, u, "a dosa again", thread="t-outage"))["outcome"] == "replied"
 
 
 async def test_genie_needs_auth_and_a_running_genie(

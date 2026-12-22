@@ -1,0 +1,43 @@
+"""Is a request too vague to pick food? Decided by plain word lists, not by the model.
+
+A message is vague when it names no dish, cuisine, restaurant, diet, spice level or meal
+("something nice", "make it two", "hello"). "The usual" and "like last time" are their own
+case: Genie offers the user's top usual instead of a generic question.
+"""
+
+import re
+
+from app.genie.constraints import extract_constraints
+from app.services.catalog import _stem, tokens
+
+# Food words beyond the catalogue's own names: meals, occasions and common dish types.
+_LEXICON_TEXT = """
+breakfast brunch lunch dinner supper snack tiffin starter dessert sweet drink beverage juice
+lassi tea chai coffee shake office party curry pizza burger sandwich wrap pasta soup salad
+roti naan kebab kabab tandoori momo noodle rice biryani pulao dosa idli thali chaat chicken
+mutton fish prawn meat egg paneer dal veg vegetarian vegan nonveg jain spicy spice mild
+healthy light street chinese indian italian continental
+"""
+FOOD_LEXICON = frozenset(_stem(w) for w in _LEXICON_TEXT.split())
+
+_USUAL = re.compile(
+    r"\b(?:(?:the|my|our)\s+usual|like\s+last\s+time|same\s+as\s+(?:last\s+time|before|usual)"
+    r"|what\s+i\s+(?:usually|always)\s+(?:get|order|have)|repeat\s+(?:my|the)\s+(?:last\s+)?order"
+    r"|order\s+again)\b",
+    re.I,
+)
+
+
+def wants_usual(text: str) -> bool:
+    return bool(_USUAL.search(text))
+
+
+def is_vague(text: str, vocabulary: frozenset[str]) -> bool:
+    """True when the message names nothing to choose food by."""
+    c = extract_constraints(text)
+    if c.diet or c.spice_min is not None or c.spice_max is not None:
+        return False
+    if any(t in vocabulary for t in tokens(text)):  # negated words ("no peanuts") don't count
+        return False
+    words = re.findall(r"[a-z]+", text.lower())
+    return not any(_stem(w) in FOOD_LEXICON for w in words)

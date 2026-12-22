@@ -1,6 +1,7 @@
 import { useEffect, useRef, type FormEvent, type RefObject } from "react";
 import type { ChatMessage, Confirmation, TraceItem } from "../types";
 import { ConfirmCard } from "./CartPanel";
+import { OrderStatusCards } from "./OrderStatusCards";
 import { Button, Chip } from "./ui";
 
 const EXAMPLES = [
@@ -102,9 +103,12 @@ function Bubble({
         )}
         {live && <ConfirmCard c={m.confirmation!} onConfirm={onConfirm} onChange={onChange} disabled={busy} compact />}
         {m.order && (
-          <p className="rounded-lg bg-green-50 px-3 py-2 text-green-800 ring-1 ring-green-200">
-            Order <span className="font-mono">{m.order.order_id}</span> placed. Track it on the right.
-          </p>
+          <>
+            <p className="rounded-lg bg-green-50 px-3 py-2 text-green-800 ring-1 ring-green-200">
+              Order <span className="font-mono">{m.order.order_id}</span> placed. Live updates follow here.
+            </p>
+            <OrderStatusCards orderId={m.order.order_id} />
+          </>
         )}
         <Trace trace={m.trace} />
       </div>

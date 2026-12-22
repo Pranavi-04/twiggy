@@ -10,10 +10,12 @@ from typing import Any
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from app import db
 from app.config import Settings, get_settings
 from app.genie.graph import GenieContext, build_graph
 from app.genie.llm import LLM
 from app.genie.mcp_tools import McpGateway
+from app.services.catalog import food_vocabulary
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +25,22 @@ class Genie:
         self.llm = llm
         self.settings = settings or get_settings()
         self.graph = build_graph(checkpointer)
+        self._vocabulary: frozenset[str] | None = None
+
+    async def vocabulary(self) -> frozenset[str]:
+        """The catalogue's food words, read once. The catalogue is public, static seed data,
+        so this one read goes to the database directly rather than through a tool."""
+        if self._vocabulary is None:
+            try:
+                async with db.SessionLocal() as session:
+                    words = await food_vocabulary(session)
+            except Exception:  # never fail a chat over it: the built-in lexicon still works
+                log.exception("Genie: could not load the food vocabulary")
+                return frozenset()
+            if words:
+                self._vocabulary = words
+            return words
+        return self._vocabulary
 
     @staticmethod
     def thread_key(user_id: object, thread_id: str) -> str:
@@ -44,6 +62,7 @@ class Genie:
             gateway=gateway or McpGateway(token),
             llm=self.llm,
             max_tool_rounds=self.settings.genie_max_tool_rounds,
+            vocabulary=await self.vocabulary(),
         )
         async for chunk in self.graph.astream(payload, config, context=ctx, stream_mode="custom"):
             yield chunk["event"], chunk["data"]

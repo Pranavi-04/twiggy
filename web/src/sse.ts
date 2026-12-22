@@ -3,21 +3,29 @@ import { ApiError, authHeaders, notifyUnauthorized } from "./api";
 export interface SseEvent {
   event: string;
   data: unknown;
+  id?: string;
 }
 
 /** POST a JSON body and yield Server-Sent Events from the response.
  *  EventSource cannot POST or send an Authorization header, so the stream is parsed here. */
-export async function* postSse(
-  path: string,
-  body: unknown,
-  signal?: AbortSignal,
-): AsyncGenerator<SseEvent> {
-  const r = await fetch(path, {
+export function postSse(path: string, body: unknown, signal?: AbortSignal): AsyncGenerator<SseEvent> {
+  return streamSse(path, {
     method: "POST",
     headers: { ...authHeaders(), "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify(body),
     signal,
   });
+}
+
+/** GET an event stream with the bearer token; pass the last seen id to resume after it. */
+export function getSse(path: string, lastEventId?: string | null, signal?: AbortSignal): AsyncGenerator<SseEvent> {
+  const headers: Record<string, string> = { ...authHeaders(), Accept: "text/event-stream" };
+  if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+  return streamSse(path, { method: "GET", headers, signal });
+}
+
+async function* streamSse(path: string, init: RequestInit): AsyncGenerator<SseEvent> {
+  const r = await fetch(path, init);
   if (r.status === 401) notifyUnauthorized();
   if (!r.ok || !r.body) {
     let err = { code: "HTTP_ERROR", message: `Request failed (${r.status}).` };
@@ -50,6 +58,7 @@ export async function* postSse(
 
 function parseEvent(raw: string): SseEvent | null {
   let event = "message";
+  let id: string | undefined;
   const data: string[] = [];
   for (const line of raw.split(/\r\n|\n|\r/)) {
     if (!line || line.startsWith(":")) continue; // comments are keep-alive pings
@@ -58,12 +67,13 @@ function parseEvent(raw: string): SseEvent | null {
     const value = i === -1 ? "" : line.slice(i + 1).replace(/^ /, "");
     if (field === "event") event = value;
     else if (field === "data") data.push(value);
+    else if (field === "id") id = value;
   }
   if (!data.length) return null;
   const text = data.join("\n");
   try {
-    return { event, data: JSON.parse(text) };
+    return { event, data: JSON.parse(text), id };
   } catch {
-    return { event, data: text };
+    return { event, data: text, id };
   }
 }

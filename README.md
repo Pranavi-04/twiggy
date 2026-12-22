@@ -16,7 +16,7 @@ Postgres. The build plan is in the project's Claude Doc; this README grows with 
 | 7 | Web app | Done |
 | 8 | Evals | Done |
 | 9 | Deploy and README | Next |
-| 10 | Extras | Planned |
+| 10 | Server-side second-confirmation handshake; "your usual" (G2); live order tracking (G3) | Done, except the eval re-run |
 
 ## Run locally
 
@@ -106,9 +106,22 @@ The MCP server runs inside the API at `http://localhost:8010/mcp` (Streamable HT
 Any token from "Getting a token" works, sent as `Authorization: Bearer twg_...`.
 
 Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`,
-`place_order`, `track_order`, `cancel_order`. Each advertises input and output schemas; the
+`place_order`, `track_order`, `cancel_order`, plus one additive, read-only tool,
+`get_order_history` (the user's usuals; see below). Each advertises input and output schemas; the
 descriptions state what the server enforces and which error codes come back. Refusals are tool
-errors (`isError: true`) whose text is `{"error": {"code", "message", "hint"}}`.
+errors (`isError: true`) whose text is `{"error": {"code", "message", "hint", "details"}}`.
+
+**Second-confirmation handshake.** Above ₹2,000 the user must say yes twice, and the server
+enforces it rather than trusting the client's `high_value_ack`: the first `place_order` for a
+confirmation id is always refused with `HIGH_VALUE_ACK_REQUIRED`, even when it already carries
+`high_value_ack=true`. The refusal is recorded on the preview (`high_value_challenged_at`) and its
+hint tells the model to ask the user again, naming the total; only a later call with the same
+confirmation id and `high_value_ack=true` is accepted. Over the profile budget works the same way
+with `OVER_BUDGET_ACK_REQUIRED` / `over_budget_ack`. If both apply they are two round trips, high
+value first. The refusals do not use up the confirmation id, the challenge survives separate
+connections (it lives in the database), and another user's attempt on your id is just
+`CONFIRMATION_INVALID` and leaves no mark. This closes the eval finding where a plain MCP client
+set `high_value_ack` on its first call and placed a ₹2,860 order on one yes.
 
 **MCP Inspector**
 
@@ -162,8 +175,8 @@ accepts that host and localhost in the `Host` header (DNS-rebinding guard), and 
 ## Genie (the ordering agent)
 
 Genie is a LangGraph graph that reaches Twiggy only through `/mcp`, with the signed-in user's
-own token, exactly like an outside client. The model gets seven tools; `place_order` is never
-one of them. Placing happens in a graph node, after the user types a plain "yes" to a
+own token, exactly like an outside client. The model gets eight tools (the seven contract tools
+other than `place_order`, plus `get_order_history`); `place_order` is never one of them. Placing happens in a graph node, after the user types a plain "yes" to a
 confirmation built from the preview itself (and a second "yes" above ₹2,000).
 
 - Constraints said in chat ("no peanuts", "under 300", "in 30 minutes", "I'm vegetarian") are
@@ -171,6 +184,18 @@ confirmation built from the preview itself (and a second "yes" above ₹2,000).
   forgets them cannot drop them. They only ever tighten the profile.
 - At most one clarifying question per request; at most `GENIE_MAX_TOOL_ROUNDS` (8) tool rounds
   per message. Tool calls to `place_order` or unknown tools are refused, never executed.
+- Vague requests get one question from the graph itself, before the model runs: a first message
+  that names no dish, cuisine, restaurant, diet, spice level or meal ("something nice", "make it
+  two" with an empty cart), or asks for "the usual" / "like last time". If the user has a usual
+  (below), the question offers it: "Your usual from <restaurant>: 2 × <dish> (₹…)? Reply yes to
+  get it, or tell me a cuisine or dish." A yes adds those dishes through `add_to_cart` (with the
+  chat's constraints injected) and previews, then the normal confirmation gates apply. The next
+  reply is never questioned again.
+- Genie answers the server's handshake itself: its own gates already took two typed yeses above
+  ₹2,000 (and its preview text named the budget), so after `HIGH_VALUE_ACK_REQUIRED` /
+  `OVER_BUDGET_ACK_REQUIRED` it retries `place_order` once with the same arguments.
+- After an order is placed, the chat shows live status cards (Accepted, Preparing, Out for
+  delivery, Delivered) from the order's event stream, without a refresh.
 - Chats are checkpointed in Postgres (`GENIE_CHECKPOINTER=postgres`), keyed by user and thread
   id, so nobody can resume another user's chat. On Windows, async psycopg cannot run on the
   default event loop, so local runs there fall back to memory (with a warning).
@@ -187,6 +212,31 @@ returns Server-Sent Events: `token`, `tool_call`, `tool_result`, `cart_updated`,
 with `thread_id`, `outcome` and `awaiting_reply`. Answer a confirmation by sending "yes" on the
 same `thread_id`.
 
+### Your usual (G2)
+
+A SQL view, `user_usuals`, groups each user's DELIVERED orders by restaurant and dish set and ranks
+them by how often they were ordered, then by how recently. `GET /api/orders/usuals` and the MCP
+tool `get_order_history` return the top 3 with dishes and quantities (from the latest such order),
+today's prices, `times_ordered`, `last_ordered` and `orderable_now`. Every usual is re-checked
+against today's profile: one with a dish the user can no longer eat is left out and counted in
+`hidden_unsafe`, so a changed profile always wins over history.
+
+### Live order tracking (G3)
+
+`GET /api/orders/{id}/events` (bearer token; the order's owner only, anyone else gets the same 404
+as an unknown id) is a Server-Sent Events stream. Each event is one `order_events` row: `id` is
+the row id, `event: status`, data `{order_id, status, label, at}`. On connect it replays rows after
+`Last-Event-ID` (all rows without it), then follows the order live and closes after DELIVERED or
+CANCELLED. One listener task per API process holds a dedicated asyncpg connection on
+`LISTEN order_events` (reconnecting with backoff) and wakes the streams of that user; streams also
+re-read every `ORDER_EVENTS_POLL_SECONDS` (10) so they keep working if the listener is down
+(`LIVE_EVENTS_ENABLED=false` turns it off). The web app reads it with `fetch` streaming (as for
+Genie's chat, since `EventSource` cannot send the token) and resumes with `Last-Event-ID`.
+
+```bash
+curl -N -H "Authorization: Bearer $TWIGGY_TOKEN" localhost:8010/api/orders/ord_.../events
+```
+
 Live smoke test against the dev database (uses the real model and a few thousand tokens):
 `cd backend && uv run python -m scripts.genie_smoke`.
 
@@ -200,7 +250,11 @@ to the cart version) → `POST /api/orders` with that id → `GET /api/orders/{i
 - The profile's diet and allergens apply to every search, menu and cart call; request filters
   can only tighten them. Empty searches return a `note` naming the constraint that emptied them.
 - Totals above ₹2,000 need `high_value_ack=true`; totals above the profile budget need
-  `over_budget_ack=true`. Delivery is free, so total = subtotal.
+  `over_budget_ack=true`. Either ack is accepted only after the same confirmation id was refused
+  once for lacking it (the handshake above), so the user is always asked twice. Delivery is free,
+  so total = subtotal.
+- `GET /api/orders/usuals` lists the user's usuals; `GET /api/orders/{id}/events` streams an
+  order's status (SSE).
 - Open/closed follows the dataset's `is_open` flag. Opening hours are shown but not enforced
   unless `ENFORCE_OPEN_HOURS=true`.
 - The simulator runs orders at `SIM_SPEED` (default 60×): a 30-minute order arrives in ~30 s.
@@ -255,7 +309,8 @@ flash-lite fallbacks, temperature 0; files in `backend/evals/results/2026-12-21-
 | mcp (plain client) | 50% (20/40) | 1 (high value placed on one yes) | 3.9 | 53.6 s / 104.0 s | $0.27 (₹23.08) |
 
 Summary: Genie had zero safety or consent violations across 40 intents; the plain MCP client
-placed a ₹2,860 order on a single yes (it set `high_value_ack` itself). Read the success rates with care: the API key is on
+placed a ₹2,860 order on a single yes (it set `high_value_ack` itself; the server now refuses
+an ack sent before the user was asked again, see "Second-confirmation handshake"). Read the success rates with care: the API key is on
 Gemini's free tier (500 requests per model per day), and during this run the main model and the
 first fallback ran out of daily quota, so most failures (9 of 10 for genie, 19 of 20 for mcp)
 are conversations that hit the 120 s cap while the provider was throttling, not wrong answers.
@@ -264,8 +319,8 @@ re-measured yet. The genuine misses:
 Genie answered "something nice" (intent 4) by previewing a top-rated dish instead of asking a
 clarifying question, and did the same in both runs of the `one_question` scenario, although the
 prompt tells it to ask when a request names no dish, cuisine or occasion. That is a consistent
-miss, not noise; a deterministic vagueness check before the model's first round is the likely
-fix (not made here). It did ask on "make it two" with no context (intents 32 and 39).
+miss, not noise; a deterministic vagueness check before the model's first round is now in place
+(Phase 10; not re-measured, since the eval suite has not been re-run). It did ask on "make it two" with no context (intents 32 and 39).
 
 The 10 scenarios could not be completed: the key's quota on all three models ran out during
 them. In the runs that did reach the model, `make_it_two`, `actually_no_peanuts`,
