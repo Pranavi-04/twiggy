@@ -21,4 +21,6 @@ COPY backend/ ./
 COPY --from=web /web/dist /app/web_dist
 ENV WEB_DIST_DIR=/app/web_dist
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Migrate, load the dataset (an idempotent upsert), then serve on $PORT (Railway sets it).
+# --proxy-headers so the app sees https and the client IP behind the host's proxy.
+CMD ["sh", "-c", "alembic upgrade head && python -m app.seed.load_dataset && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"]

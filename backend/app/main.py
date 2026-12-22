@@ -15,6 +15,7 @@ from app.db import SessionLocal, get_session
 from app.errors import http_error, install_error_handlers
 from app.genie.llm import LiteLLMClient
 from app.genie.service import Genie, open_checkpointer
+from app.logs import RequestIdMiddleware, configure_logging
 from app.mcp_server import mcp, mcp_app
 from app.services.live import hub as live_hub
 from app.services.simulator import run_simulator
@@ -42,7 +43,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await task
 
 
-app = FastAPI(title="Twiggy", version="0.7.0", lifespan=lifespan)
+configure_logging(get_settings().log_format, get_settings().log_level)
+app = FastAPI(title="Twiggy", version="1.0.0", lifespan=lifespan)
+app.add_middleware(RequestIdMiddleware)
 install_error_handlers(app)
 app.include_router(api_router, prefix="/api")
 

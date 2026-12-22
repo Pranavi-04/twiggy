@@ -2,6 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -79,6 +80,18 @@ class Settings(BaseSettings):
 
     # Trust X-Forwarded-For for the client IP (set true behind Render/Fly/Railway proxies).
     trust_proxy_headers: bool = False
+    # "json" in deploys (one JSON object per line, with a request id); "text" locally.
+    log_format: Literal["json", "text"] = "text"
+    log_level: str = "INFO"
+
+    @field_validator("database_url", "test_database_url")
+    @classmethod
+    def _asyncpg_driver(cls, v: str) -> str:
+        # Hosts such as Railway hand out postgres:// or postgresql:// URLs.
+        for prefix in ("postgres://", "postgresql://"):
+            if v.startswith(prefix):
+                return "postgresql+asyncpg://" + v[len(prefix) :]
+        return v
 
 
 @lru_cache
