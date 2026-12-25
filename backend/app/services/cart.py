@@ -320,7 +320,7 @@ async def _recent(session: AsyncSession, ctx: UserContext) -> RecentCart | None:
     saved = await session.get(SavedCart, ctx.user_id, populate_existing=True)
     order = await session.scalar(
         select(Order)
-        .where(Order.user_id == ctx.user_id)
+        .where(Order.user_id == ctx.user_id, Order.group_id.is_(None))  # friends' dishes
         .order_by(Order.placed_at.desc(), Order.id.desc())
         .limit(1)
     )

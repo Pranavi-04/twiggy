@@ -125,6 +125,38 @@ export interface Suggestions {
   dishes: { dish_id: string; name: string; restaurant_name: string; price_display: string; message: string }[];
 }
 
+/** A dish on GET /api/restaurants/{id}/menu (the fields the group page uses). */
+export interface MenuDish {
+  id: string;
+  name: string;
+  price_display: string;
+  rating: number;
+  is_available: boolean;
+}
+
+/** GET /api/groups/{code}. Until you join, members is empty and the totals are 0. */
+export interface Group {
+  code: string;
+  status: "OPEN" | "LOCKED" | "ORDERED" | "CANCELLED" | "EXPIRED";
+  joined: boolean;
+  is_host: boolean;
+  host_name: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  members: {
+    member_id: string;
+    name: string;
+    is_you: boolean;
+    is_host: boolean;
+    items: CartLine[];
+    subtotal_display: string;
+  }[];
+  item_count: number;
+  total_display: string;
+  eta_min: number | null;
+  order: { status: string; minutes_remaining: number | null } | null;
+}
+
 export interface OrderEvent {
   status: string;
   at: string;

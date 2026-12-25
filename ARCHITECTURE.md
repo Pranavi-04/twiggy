@@ -171,6 +171,8 @@ each rule twice, once over REST and once over MCP.
 | Allergens, including "nuts" and custom words | Same; the dish **name** is re-checked as well, because some dataset rows mislabel allergens | Hidden; `ALLERGEN_CONFLICT` |
 | Chat-stated restrictions (e.g. "no peanuts" said only in chat) | Optional `diet` / `exclude_allergens` on search, menu, add_to_cart **and preview_order**. Preview re-checks every line already in the cart | `ALLERGEN_CONFLICT` with every offending line; no confirmation id issued |
 | Budget | `max_total` on preview; profile budget at place | `OVER_MAX_TOTAL`; `OVER_BUDGET_ACK_REQUIRED` |
+| Group orders: each person's own diet and allergens | `services/groups.py` when a dish is added; `services/group_basket.py` `conflict` again at preview and place | `DIET_CONFLICT` / `ALLERGEN_CONFLICT` to the person adding; `GROUP_DISH_CONFLICT` to the host, without the reason |
+| Group orders: only the host orders, members edit only their own dishes | `services/groups.py`; the confirmation id is bound to the host and the group's version | `GROUP_HOST_ONLY`, `GROUP_NOT_JOINED`, `GROUP_LOCKED`, `CART_CHANGED` |
 | Consent before paying | Only a valid `cnf_…` id can place an order (§6) | `CONFIRMATION_INVALID` / `_EXPIRED` / `_USED`, `CART_CHANGED` |
 | Second yes above ₹2,000 or over budget | `orders.place` handshake (§6) | `HIGH_VALUE_ACK_REQUIRED` with "ask the user, naming ₹X" |
 | Prices and availability drift | Re-checked at preview and again at place | `PRICE_CHANGED` (the cart is repriced and committed), `DISH_UNAVAILABLE`, `RESTAURANT_CLOSED` |

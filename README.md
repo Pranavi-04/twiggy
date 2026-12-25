@@ -384,6 +384,28 @@ confirms an order:** while Genie waits for a yes, spoken words only fill the box
 taps Send or Confirm. Tests with a fake speech engine: `npm run dev`, then
 `TWIGGY_URL=http://localhost:5173 npx playwright test e2e/voice.spec.ts`.
 
+### Group orders
+
+"Start group order" on the cart creates a link (`/#group=<code>`). Friends open it, sign in and
+add their own dishes from that restaurant's menu; the host reviews and confirms, and everyone
+sees the status. It is delivered to the host's address, and each person's subtotal is shown
+(Twiggy has no payments to split).
+
+- **Each dish is checked against the profile of the person who added it**, so a vegetarian host
+  can order a friend's chicken, and a friend's allergy still counts. It is checked when added, at
+  the review and when the order is placed.
+- **The host confirms exactly what was shown.** Reviewing locks the group. The confirmation id is
+  tied to the group's version, so reopening it makes the id useless. The second yes above ₹2,000
+  or over the host's budget works as for any order.
+- **Privacy.** Members see names and dishes only. If someone's profile changes, the host is told
+  "Priya's <dish> needs changing", never why.
+- A link works for 2 hours and 20 people. Group orders never appear among the host's usuals.
+
+REST: `POST /api/groups`, then under `/api/groups/{code}`: `GET`, `POST /join`, `PUT /items`,
+`DELETE /members/{id}`, and for the host `POST /preview`, `/reopen` and `/cancel`. The host places
+the previewed order with `POST /api/orders`. Browser test (no LLM key needed):
+`npx playwright test e2e/group.spec.ts`.
+
 ### Live order tracking
 
 `GET /api/orders/{id}/events` is a Server-Sent Events stream. Only the order's owner can read it;

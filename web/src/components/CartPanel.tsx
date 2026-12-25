@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { errorMessage, get, post } from "../api";
-import type { Cart, CartLine, Confirmation, Order } from "../types";
+import type { Cart, CartLine, Confirmation, Group, Order } from "../types";
 import { RecentCartButton } from "./RecentCart";
 import { Button, Chip, ErrorNote } from "./ui";
 
@@ -170,6 +170,34 @@ export function OrderCard({ initial, onChange }: { initial: Order; onChange?: (o
   );
 }
 
+/** Starts a group order with this cart's dishes as the host's own. The cart itself stays. */
+function StartGroupButton({ cart, disabled }: { cart: Cart; disabled: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function start() {
+    setBusy(true);
+    setError(null);
+    try {
+      const g = await post<Group>("/api/groups", {
+        restaurant_id: cart.restaurant_id,
+        items: cart.items.map((i) => ({ dish_id: i.dish_id, quantity: i.quantity })),
+      });
+      window.location.hash = `group=${g.code}`;
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Button variant="secondary" className="w-full" onClick={start} disabled={disabled || busy} data-testid="start-group">
+        Start group order
+      </Button>
+      {error && <ErrorNote>{error}</ErrorNote>}
+    </>
+  );
+}
+
 export function CartPanel({
   cart,
   confirmation,
@@ -209,6 +237,7 @@ export function CartPanel({
                 {cart!.total_display}
               </span>
             </div>
+            <StartGroupButton cart={cart!} disabled={busy || confirmation !== null} />
           </>
         )}
         <RecentCartButton cart={cart} disabled={busy} onRestored={onCartRestored} />

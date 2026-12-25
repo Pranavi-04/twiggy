@@ -2,12 +2,27 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { get, post, setUnauthorizedHandler, tokenStore } from "./api";
 import { CartPanel } from "./components/CartPanel";
 import { Chat } from "./components/Chat";
+import { GroupPage } from "./components/GroupPage";
 import { ProfileDrawer } from "./components/ProfileDrawer";
 import { AuthScreen } from "./components/AuthScreen";
 import { Button, Chip, allergenLabel } from "./components/ui";
 import { DIET_LABELS, type Cart, type Profile } from "./types";
 import { useGenie } from "./useGenie";
 import { useReadAloud } from "./useVoice";
+
+/** The group order in the link, "#group=CODE". The part after # is never sent to the server, and
+ *  it survives signing in, so a friend lands on the group page after creating an account. */
+const groupInLink = () => /^#group=([\w-]{1,40})$/.exec(window.location.hash)?.[1] ?? null;
+
+function useGroupLink(): string | null {
+  const [code, setCode] = useState(groupInLink);
+  useEffect(() => {
+    const read = () => setCode(groupInLink());
+    window.addEventListener("hashchange", read);
+    return () => window.removeEventListener("hashchange", read);
+  }, []);
+  return code;
+}
 
 function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile: (p: Profile) => void; onLogout: () => void }) {
   const [cart, setCart] = useState<Cart | null>(null);
@@ -111,6 +126,7 @@ function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile
 
 export default function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
+  const group = useGroupLink();
   const [checking, setChecking] = useState(Boolean(tokenStore.get()));
 
   const loadProfile = useCallback(async () => {
@@ -144,6 +160,7 @@ export default function App() {
   }
 
   if (checking) return <p className="p-6 text-sm text-stone-500">Loading…</p>;
-  if (!profile) return <AuthScreen onSignedIn={loadProfile} />;
+  if (!profile) return <AuthScreen onSignedIn={loadProfile} forGroup={group !== null} />;
+  if (group) return <GroupPage key={group} code={group} onClose={() => (window.location.hash = "")} />;
   return <Shell profile={profile} setProfile={setProfile} onLogout={logout} />;
 }

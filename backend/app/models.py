@@ -17,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     Time,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
@@ -26,6 +27,7 @@ from app.domain.diet import DIETS
 
 VEG_TYPES = ("veg", "egg", "nonveg")
 ORDER_STATUSES = ("PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED")
+GROUP_STATUSES = ("OPEN", "LOCKED", "ORDERED", "CANCELLED")
 TOKEN_KINDS = ("web", "mcp", "eval")
 
 
@@ -207,6 +209,50 @@ class CartItem(Base):
     unit_price_paise: Mapped[int] = mapped_column(Integer)
 
 
+class GroupOrder(Base):
+    """Friends adding dishes from one restaurant to one order, placed by the host."""
+
+    __tablename__ = "group_orders"
+    __table_args__ = (CheckConstraint(_in("status", GROUP_STATUSES), name="group_status_valid"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    code: Mapped[str] = mapped_column(String(40), unique=True)  # 128 random bits, in the link
+    host_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id"))
+    status: Mapped[str] = mapped_column(String(20), default="OPEN", server_default="OPEN")
+    # Bumped by every change, like Cart.version: ties a confirmation id to what the host saw.
+    version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = _now()
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class GroupMember(Base):
+    __tablename__ = "group_members"
+    __table_args__ = (UniqueConstraint("group_id", "user_id", name="group_member_once"),)
+
+    # What other members see instead of the user id.
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    group_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("group_orders.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    joined_at: Mapped[datetime] = _now()
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # by the host
+
+
+class GroupItem(Base):
+    __tablename__ = "group_items"
+    __table_args__ = (CheckConstraint("quantity BETWEEN 1 AND 10", name="group_quantity_range"),)
+
+    member_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("group_members.id", ondelete="CASCADE"), primary_key=True
+    )
+    dish_id: Mapped[str] = mapped_column(ForeignKey("dishes.id"), primary_key=True)
+    quantity: Mapped[int] = mapped_column(SmallInteger)
+
+
 class OrderPreview(Base):
     """The confirmation id. Single use, short expiry, tied to one cart version."""
 
@@ -218,6 +264,10 @@ class OrderPreview(Base):
     )
     restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id"))
     cart_version: Mapped[int] = mapped_column(Integer)
+    # Set for a group order; cart_version is then the group's version.
+    group_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("group_orders.id", ondelete="CASCADE")
+    )
     items: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
     subtotal_paise: Mapped[int] = mapped_column(Integer)
     delivery_fee_paise: Mapped[int] = mapped_column(Integer)
@@ -248,6 +298,10 @@ class Order(Base):
     restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id"))
     # Unique: a retried place_order with the same confirmation id cannot make a second order.
     preview_id: Mapped[str] = mapped_column(ForeignKey("order_previews.id"), unique=True)
+    # A group order holds friends' dishes, so it never counts as the host's usual.
+    group_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("group_orders.id", ondelete="SET NULL"), index=True
+    )
     items: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
     subtotal_paise: Mapped[int] = mapped_column(Integer)
     delivery_fee_paise: Mapped[int] = mapped_column(Integer)
@@ -298,6 +352,9 @@ __all__ = [
     "Cart",
     "CartItem",
     "Dish",
+    "GroupItem",
+    "GroupMember",
+    "GroupOrder",
     "Order",
     "OrderEvent",
     "OrderPreview",

@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     preview_ttl_seconds: int = 300  # a confirmation id lives 5 minutes
     # How long "replace your cart?" stays answerable: replace_cart=true after the refusal.
     cart_replace_ttl_seconds: int = 600
+    group_ttl_minutes: int = 120  # how long friends can join and the host can order
+    group_max_members: int = 20
     # Opening hours are informational unless enforced; the dataset's is_open flag always is.
     # Enforcing hours would close 108 of 120 restaurants whenever tests run after 23:00 IST.
     enforce_open_hours: bool = False

@@ -1,5 +1,6 @@
 """Commerce request/response models. Money goes out as whole rupees plus a display string."""
 
+import uuid
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -310,3 +311,47 @@ class SuggestionsOut(BaseModel):
     slot: Literal["breakfast", "lunch", "snack", "dinner", "late_night"]
     weather: Literal["rain", "hot", "cold", "normal"]
     dishes: list[SuggestedDish] = Field(description="At most 3, best fit first")
+
+
+# --- Group orders ---------------------------------------------------------------------------
+
+
+class GroupItemIn(BaseModel):
+    dish_id: Annotated[str, Field(pattern=r"^[Dd]\d{4}$", description="Like D0001")]
+    quantity: Annotated[int, Field(ge=0, le=10, description="How many in total; 0 removes it")]
+
+
+class GroupCreateIn(BaseModel):
+    restaurant_id: Annotated[str, Field(max_length=8)]
+    items: Annotated[list[GroupItemIn], Field(max_length=50)] = []
+
+
+class GroupMemberOut(BaseModel):
+    member_id: uuid.UUID
+    name: str
+    is_you: bool
+    is_host: bool
+    items: list[CartLine]
+    subtotal_display: str
+
+
+class GroupOrderStatus(BaseModel):
+    status: str
+    minutes_remaining: int | None
+
+
+class GroupOut(BaseModel):
+    code: str
+    status: Literal["OPEN", "LOCKED", "ORDERED", "CANCELLED", "EXPIRED"]
+    joined: bool = Field(description="False: only the fields up to expires_at are filled in")
+    is_host: bool
+    host_name: str
+    restaurant_id: str
+    restaurant_name: str
+    expires_at: datetime
+    members: list[GroupMemberOut] = []
+    item_count: int = 0
+    total: Rupees = 0
+    total_display: str = "₹0"
+    eta_min: int | None = Field(None, description="To the host's address")
+    order: GroupOrderStatus | None = None

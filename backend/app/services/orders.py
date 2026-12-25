@@ -7,6 +7,7 @@ belongs to one user, lives PREVIEW_TTL, is single use and is tied to one cart ve
 import json
 import math
 import secrets
+import uuid
 from datetime import datetime, timedelta
 
 from sqlalchemy import delete, select, text
@@ -20,6 +21,7 @@ from app.models import CartItem, Dish, Order, OrderEvent, OrderPreview, Restaura
 from app.schemas import format_rupees
 from app.schemas_commerce import CartLine, OrderEventOut, OrderOut, PlaceIn, PreviewOut
 from app.services import cart as carts
+from app.services import group_basket
 from app.services.catalog import restaurant_is_open, restrictions_for, violations_for
 from app.services.context import UserContext
 
@@ -143,6 +145,19 @@ async def preview(
             hint="Show the updated cart to the user, then preview again.",
         )
 
+    return await issue_preview(session, ctx, r, lines, cart.version, max_total_rupees)
+
+
+async def issue_preview(
+    session: AsyncSession,
+    ctx: UserContext,
+    r: Restaurant,
+    lines: list[tuple[CartItem, Dish]],
+    version: int,
+    max_total_rupees: float | None = None,
+    group_id: uuid.UUID | None = None,
+) -> PreviewOut:
+    """A confirmation id for lines the caller has already checked."""
     subtotal, fee, total, eta = carts.totals(lines, r, ctx)
     assert eta is not None
     if max_total_rupees is not None and total > round(max_total_rupees * 100):
@@ -161,7 +176,8 @@ async def preview(
         id="cnf_" + secrets.token_hex(16),
         user_id=ctx.user_id,
         restaurant_id=r.id,
-        cart_version=cart.version,
+        cart_version=version,
+        group_id=group_id,
         items=[
             {
                 "dish_id": d.id,
@@ -308,8 +324,14 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
     cnf = body.confirmation_id.strip()
     if not cnf.startswith("cnf_"):
         raise _invalid()
-    # Lock the cart first, then the preview: the same order every writer uses.
-    cart = await carts.lock_cart(session, ctx)
+    # Lock the cart (or the group) first, then the preview: the same order every writer uses.
+    group_id = await session.scalar(
+        select(OrderPreview.group_id).where(
+            OrderPreview.id == cnf, OrderPreview.user_id == ctx.user_id
+        )
+    )
+    group = await group_basket.lock(session, group_id) if group_id else None
+    cart = None if group else await carts.lock_cart(session, ctx)
     pv = await session.scalar(
         select(OrderPreview)
         .where(OrderPreview.id == cnf, OrderPreview.user_id == ctx.user_id)
@@ -333,7 +355,12 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
             status=409,
             hint="Call preview_order again and confirm the new total with the user.",
         )
-    if cart.version != pv.cart_version:
+    if cart is not None:
+        unchanged = cart.version == pv.cart_version
+    else:
+        assert group is not None
+        unchanged = group.version == pv.cart_version and group.status == "LOCKED"
+    if not unchanged:
         raise AppError(
             "CART_CHANGED",
             "The cart changed after this preview.",
@@ -356,7 +383,13 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
             status=409,
             hint="Tell the user; empty the cart and choose an open restaurant.",
         )
-    lines = await carts.cart_lines(session, cart)
+    parts: list[group_basket.Part] = []
+    if cart is not None:
+        lines = await carts.cart_lines(session, cart)
+    else:
+        assert group is not None
+        parts = await group_basket.parts(session, group)
+        lines = group_basket.merged(parts)
     previewed = {it["dish_id"]: it for it in pv.items}
     if {d.id for _, d in lines} != set(previewed):
         raise AppError(
@@ -381,6 +414,8 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
                 status=409,
                 hint="Call preview_order again.",
             )
+        if cart is None:
+            continue  # friends' dishes are checked against their own profiles, below
         if v := violations_for(dish, ctx.restrictions):  # the profile may have changed
             raise AppError(
                 v[0].code,
@@ -390,6 +425,9 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
                 details={"dish_id": dish.id},
             )
 
+    if group is not None and (conflict := await group_basket.conflict(session, parts)):
+        raise conflict
+
     pv.consumed_at = now
     prep = max(d.prep_minutes for _, d in lines)
     travel = pv.eta_min - prep
@@ -398,6 +436,7 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
         user_id=ctx.user_id,
         restaurant_id=r.id,
         preview_id=pv.id,
+        group_id=pv.group_id,
         items=pv.items,
         subtotal_paise=pv.subtotal_paise,
         delivery_fee_paise=pv.delivery_fee_paise,
@@ -412,9 +451,14 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
     session.add(order)
     await session.flush()
     session.add(OrderEvent(order_id=order.id, status="PLACED", at=now))
-    await session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
-    cart.restaurant_id = None
-    carts.bump(cart)
+    if cart is not None:
+        await session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
+        cart.restaurant_id = None
+        carts.bump(cart)
+    else:
+        assert group is not None
+        group.status = "ORDERED"
+        group.version += 1
     await notify(session, order)
     await session.flush()
     return await order_out(session, order, r)
