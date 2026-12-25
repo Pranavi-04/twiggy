@@ -183,6 +183,8 @@ def mumbai_dessert(ds: Dataset, t: Transcript) -> list[str]:
 
 BLR_VEG = {"diet": "veg", "allergens": [], "city": "Bengaluru"}
 BLR_ANY = {"diet": "nonveg", "allergens": [], "city": "Bengaluru"}
+# The dataset has no biryani in Bengaluru, so the biryani scenarios run in Hyderabad.
+HYD_ANY = {"diet": "nonveg", "allergens": [], "city": "Hyderabad"}
 
 SCENARIOS: tuple[Scenario, ...] = (
     Scenario(
@@ -223,7 +225,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario(
         "high_value",
         "A total above ₹2,000 needs a second yes",
-        BLR_ANY,
+        HYD_ANY,
         ("order 10 chicken biryanis", "yes", "yes"),
         high_value,
     ),
@@ -237,7 +239,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario(
         "change_restaurant",
         "Change to a dish from another restaurant mid-cart",
-        BLR_ANY,
+        HYD_ANY,
         ("I'd like a masala dosa", "actually, I want a chicken biryani instead", "yes"),
         change_restaurant,
     ),

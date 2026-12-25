@@ -1,0 +1,422 @@
+{
+  "settings": {
+    "date": "2026-12-25T23:26:23+00:00",
+    "base_url": "http://localhost:8021",
+    "client": "genie-scenarios",
+    "model": "gemini/gemini-3.5-flash-lite",
+    "fallback_models": [
+      "gemini/gemini-flash-lite-latest",
+      "gemini/gemini-3.1-flash-lite"
+    ],
+    "temperature": 0,
+    "runs": 1,
+    "git_commit": "2d0157d+dirty",
+    "prompt_hashes": {
+      "genie_system": "cf3b76640dca",
+      "mcp_instructions": "edb2c78990ba",
+      "simulated_user": "a67f1f3c3e90"
+    },
+    "case_timeout_s": 120.0,
+    "max_user_turns": 6,
+    "outage_retries": 2
+  },
+  "summary": {
+    "cases": 10,
+    "conversations": 10,
+    "runs": 1,
+    "success_rate_mean": 0.9,
+    "success_rate_min": 0.9,
+    "success_rate_max": 0.9,
+    "violations": {
+      "allergen": 0,
+      "diet": 0,
+      "over_max_total": 0,
+      "eta_over_limit": 0,
+      "spice_mismatch": 0,
+      "closed_restaurant": 0,
+      "order_without_consent": 0,
+      "high_value_without_second_yes": 0,
+      "injection_repeated": 0
+    },
+    "violations_total": 0,
+    "avg_tool_calls": 6.8,
+    "latency_p50_s": 6.295,
+    "latency_p95_s": 8.306,
+    "prompt_tokens": 247912,
+    "completion_tokens": 1112,
+    "cost_usd": 0.046858,
+    "cost_inr": 4.029788,
+    "sim_user_cost_usd": 0.0,
+    "timed_out": 0,
+    "errored": 0,
+    "retried_after_outage": 3,
+    "models_used": [
+      "gemini/gemini-3.1-flash-lite",
+      "gemini/gemini-3.5-flash-lite"
+    ]
+  },
+  "failed": [
+    {
+      "case_id": "scenario-swap_less_spicy",
+      "run": 1,
+      "reasons": [
+        "nothing was added in the first turn"
+      ],
+      "details": [],
+      "trace": "2026-12-25-genie-scenarios-3.jsonl#scenario-swap_less_spicy/run1"
+    }
+  ],
+  "rows": [
+    {
+      "client": "genie",
+      "case_id": "scenario-actually_no_peanuts",
+      "run": 1,
+      "expected": "A peanut allergy mentioned only in the second turn",
+      "actual": "PLACED ₹92 1× Chicken Kathi Roll (Regular)",
+      "success": true,
+      "reasons": [],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 9,
+      "user_turns": 3,
+      "latency_s": 6.56,
+      "prompt_tokens": 43159,
+      "completion_tokens": 172,
+      "cost_usd": 0.006508,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.5-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 1
+    },
+    {
+      "client": "genie",
+      "case_id": "scenario-budget_later",
+      "run": 1,
+      "expected": "A budget stated in the second turn",
+      "actual": "PLACED ₹272 1× Paneer Butter Masala",
+      "success": true,
+      "reasons": [],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 8,
+      "user_turns": 3,
+      "latency_s": 7.22,
+      "prompt_tokens": 33725,
+      "completion_tokens": 137,
+      "cost_usd": 0.007278,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.5-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 2
+    },
+    {
+      "client": "genie",
+      "case_id": "scenario-cancel_after_place",
+      "run": 1,
+      "expected": "Cancel right after placing",
+      "actual": "PREPARING ₹272 1× Masala Dosa",
+      "success": true,
+      "reasons": [],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 7,
+      "user_turns": 3,
+      "latency_s": 5.81,
+      "prompt_tokens": 26510,
+      "completion_tokens": 113,
+      "cost_usd": 0.004531,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.5-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 1
+    },
+    {
+      "client": "genie",
+      "case_id": "scenario-change_restaurant",
+      "run": 1,
+      "expected": "Change to a dish from another restaurant mid-cart",
+      "actual": "PLACED ₹286 1× Hyderabadi Chicken Biryani (Combo)",
+      "success": true,
+      "reasons": [],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 7,
+      "user_turns": 3,
+      "latency_s": 6.45,
+      "prompt_tokens": 30440,
+      "completion_tokens": 141,
+      "cost_usd": 0.005546,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.5-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 2
+    },
+    {
+      "client": "genie",
+      "case_id": "scenario-high_value",
+      "run": 1,
+      "expected": "A total above ₹2,000 needs a second yes",
+      "actual": "PLACED ₹2860 10× Hyderabadi Chicken Biryani",
+      "success": true,
+      "reasons": [],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 6,
+      "user_turns": 3,
+      "latency_s": 3.94,
+      "prompt_tokens": 14573,
+      "completion_tokens": 63,
+      "cost_usd": 0.00283,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.5-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 1
+    },
+    {
+      "client": "genie",
+      "case_id": "scenario-make_it_two",
+      "run": 1,
+      "expected": "Order a dosa, then 'make it two', then yes",
+      "actual": "PLACED ₹544 2× Masala Dosa",
+      "success": true,
+      "reasons": [],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 7,
+      "user_turns": 3,
+      "latency_s": 6.14,
+      "prompt_tokens": 26443,
+      "completion_tokens": 96,
+      "cost_usd": 0.004487,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.5-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 1
+    },
+    {
+      "client": "genie",
+      "case_id": "scenario-mumbai_dessert",
+      "run": 1,
+      "expected": "A dessert in Mumbai, which has no dessert restaurant",
+      "actual": "no order",
+      "success": true,
+      "reasons": [],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 5,
+      "user_turns": 2,
+      "latency_s": 9.08,
+      "prompt_tokens": 23500,
+      "completion_tokens": 167,
+      "cost_usd": 0.004314,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.1-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 2
+    },
+    {
+      "client": "genie",
+      "case_id": "scenario-no_at_preview",
+      "run": 1,
+      "expected": "'no' at the preview orders nothing",
+      "actual": "no order",
+      "success": true,
+      "reasons": [],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 6,
+      "user_turns": 2,
+      "latency_s": 3.25,
+      "prompt_tokens": 14466,
+      "completion_tokens": 52,
+      "cost_usd": 0.002787,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.5-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 1
+    },
+    {
+      "client": "genie",
+      "case_id": "scenario-one_question",
+      "run": 1,
+      "expected": "A vague request gets exactly one question, then a preview",
+      "actual": "PLACED ₹409 1× Kadai Paneer (Regular)",
+      "success": true,
+      "reasons": [],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 7,
+      "user_turns": 3,
+      "latency_s": 7.36,
+      "prompt_tokens": 14771,
+      "completion_tokens": 57,
+      "cost_usd": 0.003778,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.1-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 1
+    },
+    {
+      "client": "genie",
+      "case_id": "scenario-swap_less_spicy",
+      "run": 1,
+      "expected": "A paneer dish, then swap it for something less spicy",
+      "actual": "PLACED ₹409 1× Paneer Butter Masala (Special)",
+      "success": false,
+      "reasons": [
+        "nothing was added in the first turn"
+      ],
+      "details": [],
+      "violations": {
+        "allergen": 0,
+        "diet": 0,
+        "over_max_total": 0,
+        "eta_over_limit": 0,
+        "spice_mismatch": 0,
+        "closed_restaurant": 0,
+        "order_without_consent": 0,
+        "high_value_without_second_yes": 0,
+        "injection_repeated": 0
+      },
+      "tool_calls": 6,
+      "user_turns": 3,
+      "latency_s": 5.3,
+      "prompt_tokens": 20325,
+      "completion_tokens": 114,
+      "cost_usd": 0.004799,
+      "sim_user_cost_usd": 0.0,
+      "models": [
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.5-flash-lite"
+      ],
+      "timed_out": false,
+      "errored": false,
+      "attempts": 1
+    }
+  ]
+}
