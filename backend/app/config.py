@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     signup_rate_limit_per_minute: int = 20
     # Orders
     preview_ttl_seconds: int = 300  # a confirmation id lives 5 minutes
+    # How long "replace your cart?" stays answerable: replace_cart=true after the refusal.
+    cart_replace_ttl_seconds: int = 600
+    group_ttl_minutes: int = 120  # how long friends can join and the host can order
+    group_max_members: int = 20
     # Opening hours are informational unless enforced; the dataset's is_open flag always is.
     # Enforcing hours would close 108 of 120 restaurants whenever tests run after 23:00 IST.
     enforce_open_hours: bool = False
@@ -44,6 +48,10 @@ class Settings(BaseSettings):
     # working (more slowly) if the listener is down or disabled.
     live_events_enabled: bool = True
     order_events_poll_seconds: float = 10.0
+
+    # Weather for the suggestions on the empty chat (Open-Meteo, no key). Sends only the city
+    # centre. When off or unreachable, suggestions follow the time of day alone.
+    weather_enabled: bool = True
 
     # Admin endpoints (toggle a restaurant open/closed for tests). Disabled when empty.
     admin_token: str = ""

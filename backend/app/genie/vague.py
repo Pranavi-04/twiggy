@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 from app.genie.constraints import extract_constraints
+from app.genie.hinglish import normalize
 from app.services.catalog import _stem, tokens
 
 # Food words beyond the catalogue's own names: meals, occasions and common dish types.
@@ -35,11 +36,27 @@ _USUAL = re.compile(
 
 
 def wants_usual(text: str) -> bool:
-    return bool(_USUAL.search(text))
+    return bool(_USUAL.search(normalize(text)))
+
+
+# About an order already placed ("cancel that order", "where is my order", "order kahan hai").
+# It names no food, but it is not a vague food request either.
+_ABOUT_ORDER = re.compile(
+    r"\bcancel(?:led|lation)?\b|\btrack(?:ing)?\b"
+    r"|\b(?:where|when|status|kahan|kaha|kab)\b.*\b(?:order|food|delivery)\b"
+    r"|\b(?:order|food|delivery)\b.*\b(?:where|status|late|kahan|kaha|kab)\b",
+    re.I,
+)
+
+
+def about_placed_order(text: str) -> bool:
+    """True when the message asks to cancel or follow an order, not to choose food."""
+    return bool(_ABOUT_ORDER.search(text))
 
 
 def is_vague(text: str, vocabulary: frozenset[str]) -> bool:
     """True when the message names nothing to choose food by."""
+    text = normalize(text)
     c = extract_constraints(text)
     if c.diet or c.spice_min is not None or c.spice_max is not None:
         return False
@@ -67,6 +84,7 @@ _EDIT_FILLER = frozenset(
 
 def is_vague_edit(text: str, vocabulary: frozenset[str]) -> bool:
     """True for "change", "change it", "something else", "different": a change, nothing named."""
+    text = normalize(text)
     if re.search(r"\d", text):  # "change it to 2" names a quantity
         return False
     words = re.findall(r"[a-z']+", text.lower())
@@ -90,7 +108,7 @@ _ADDITIVE = re.compile(
 
 def wants_to_add(text: str) -> bool:
     """True when the message asks to add to the existing cart rather than start over."""
-    return bool(_ADDITIVE.search(text))
+    return bool(_ADDITIVE.search(normalize(text)))
 
 
 # Words that edit what is already in the cart ("make it two", "remove the naan"): with no
@@ -103,7 +121,32 @@ _CART_EDIT = re.compile(
 
 def edits_cart(text: str) -> bool:
     """True when the message edits the existing cart ("make it two", "remove the naan")."""
-    return bool(_CART_EDIT.search(text))
+    return bool(_CART_EDIT.search(normalize(text)))
+
+
+# "Add to cart" in words: the user keeps Genie's suggestion in their cart without ordering it.
+_TO_CART = re.compile(r"\b(?:add|put|keep|save|move)\b.*\b(?:cart|basket)\b", re.I)
+_CART_FILLER = frozenset(
+    {
+        "add", "put", "keep", "save", "move", "it", "this", "that", "them", "these", "those",
+        "to", "in", "into", "the", "my", "cart", "basket", "just", "for", "now", "only",
+        "please", "pls", "ok", "okay", "yes", "yeah", "sure", "and", "later", "all", "of",
+        "both", "everything", "go", "ahead", "can", "you", "i'll", "will", "instead",
+    }
+)  # fmt: skip
+
+
+def asks_to_cart(text: str) -> bool:
+    """True when the message asks to put food in the cart ("add a dosa to my cart")."""
+    return bool(_TO_CART.search(normalize(text)))
+
+
+def is_cart_only(text: str) -> bool:
+    """True for "add to cart", "just put it in my cart for now": keep the order shown in the
+    cart, and nothing else ("add a coke to my cart" names a dish, so it is an edit)."""
+    text = normalize(text)
+    words = re.findall(r"[a-z']+", text.lower())
+    return asks_to_cart(text) and all(w in _CART_FILLER for w in words)
 
 
 # A message that opens like a fresh order ("want something tangy", "get me a dosa", "order
@@ -144,6 +187,7 @@ _POINTS_BACK = frozenset(
 
 def starts_new_order(text: str) -> bool:
     """True when the message asks for a new order rather than editing the pending one."""
+    text = normalize(text)
     m = _NEW_ORDER_OPENER.search(text)
     if not m:
         return False
@@ -167,7 +211,7 @@ _PICK_FILLER = frozenset(
         "with", "i", "i'll", "ill", "take", "lets", "let's", "let", "us", "pick", "choose",
         "want", "that", "order", "repeat", "yes", "ok", "okay", "sure", "yeah", "yep", "just",
         "from", "me", "give", "get", "do", "is", "it", "will", "have", "id", "i'd", "like",
-        "a", "fine", "thanks", "again",
+        "a", "fine", "thanks", "again", "wala", "wali", "haan", "ji", "chahiye",
     }
 )  # fmt: skip
 _PICK_YES = frozenset(
@@ -178,6 +222,23 @@ _PICK_YES = frozenset(
     }
 )  # fmt: skip
 _NAME_GENERIC = frozenset({"the", "and", "of", "restaurant", "cafe", "kitchen", "house"})
+
+
+# Hindi picks. Read only here: elsewhere "doosra" means "another" and "do" means "give".
+_HINDI_PICKS = {
+    "pehla": "first", "pehli": "first", "pehle": "first", "doosra": "second", "dusra": "second",
+    "doosri": "second", "dusri": "second", "teesra": "third", "teesri": "third",
+}  # fmt: skip
+_HINDI_NUMBER = re.compile(
+    r"\s*(?:(?:number|option)\s+)?(ek|do|teen)(?:\s+(?:number|wala|wali))?[\s.!]*", re.I
+)
+
+
+def _hindi_pick(text: str) -> str:
+    """ "doosra wala" -> "second wala", "do" -> "2" (only when the number is the whole reply)."""
+    if m := _HINDI_NUMBER.fullmatch(text):
+        return {"ek": "1", "do": "2", "teen": "3"}[m.group(1).lower()]
+    return re.sub(r"[a-z]+", lambda m: _HINDI_PICKS.get(m.group(), m.group()), text.lower())
 
 
 def _pick_words(text: str) -> list[str]:
@@ -193,7 +254,7 @@ def pick_option(text: str, options: Sequence[dict[str, Any]]) -> int | Literal["
     "2 please" pick by number; "chaat point" picks the one option whose restaurant name holds
     every word of the reply (besides filler)."""
     n = len(options)
-    words = _pick_words(text)
+    words = _pick_words(_hindi_pick(text))
     if not words or len(words) > 8:
         return None
     # A restaurant name: every non-filler word belongs to exactly one option's name.

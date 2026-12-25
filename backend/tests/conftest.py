@@ -79,6 +79,12 @@ def _reset_rate_limits() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_weather_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never reach the real weather service."""
+    monkeypatch.setattr(get_settings(), "weather_enabled", False)
+
+
+@pytest.fixture(autouse=True)
 def _reset_clock() -> Iterator[None]:
     clock.reset()
     yield

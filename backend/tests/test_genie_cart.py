@@ -51,11 +51,19 @@ def names(events: Any) -> list[str]:
 
 async def test_tangy_chat_replay(client: AsyncClient, seeded: AsyncEngine) -> None:
     u = await pune_user(client)
-    await put(client, u, PANI_PURI, DABELI)
     llm = ScriptedLLM([])
     genie = Genie(llm, InMemorySaver())
 
-    # 1. A new request: the leftover dishes are cleared first, and the reply says so.
+    # 0. Genie suggests Pani Puri and Dabeli; the user never keeps or orders them.
+    llm.steps = [
+        tool("add_to_cart", dish_id=PANI_PURI),
+        tool("add_to_cart", dish_id=DABELI),
+        tool("preview_order"),
+    ]
+    t0 = await run(genie, u, "t", "pani puri and dabeli from green cafe")
+    assert done(t0)["outcome"] == "awaiting_confirmation"
+
+    # 1. A new request: Genie's unkept suggestion is taken back first.
     llm.steps = [
         tool("search_restaurants", query="spicy"),
         say(
@@ -63,23 +71,16 @@ async def test_tangy_chat_replay(client: AsyncClient, seeded: AsyncEngine) -> No
             "Would you like a slightly longer delivery time, or something else?"
         ),
     ]
-    first_message = "Something spicy under ₹300 that arrives in 30 minutes, no peanuts"
+    first_message = "Want something spicy under ₹300 that arrives in 30 minutes, no peanuts"
     t1 = await run(genie, u, "t", first_message)
     assert names(t1) == ["view_cart", "add_to_cart", "add_to_cart", "search_restaurants"]
-    assert text_of(t1).startswith(
-        "I cleared 1 × Pani Puri (Special), 1 × Dabeli (Special) left in your cart from before."
-    )
     assert await cart_of(client, u) == {}
     search = named(t1, "tool_call")[-1]["arguments"]
     assert (search["max_price"], search["max_eta_min"], search["spice_min"]) == (300, 30, 3)
     assert done(t1)["outcome"] == "asked_question"
 
-    # The live state at turn 2: the same two dishes in the cart.
-    await put(client, u, PANI_PURI, DABELI)
-
-    # 2. "want something tangy under 300" is a new request (no preview was pending): the cart
-    #    is emptied again, the old 30 minutes and spice are gone, ₹300 and "no peanuts" hold,
-    #    and the model cannot loosen them.
+    # 2. "want something tangy under 300" is a new request: the old 30 minutes and spice are
+    #    gone, ₹300 and "no peanuts" hold, and the model cannot loosen them.
     llm.steps = [
         tool(
             "search_restaurants",
@@ -93,12 +94,9 @@ async def test_tangy_chat_replay(client: AsyncClient, seeded: AsyncEngine) -> No
         tool("preview_order", max_total=300),
     ]
     t2 = await run(genie, u, "t", "want something tangy under 300")
-    assert names(t2)[:3] == ["view_cart", "add_to_cart", "add_to_cart"]
-    assert text_of(t2).startswith(
-        "I cleared 1 × Pani Puri (Special), 1 × Dabeli (Special) left in your cart from before."
-    )
+    assert names(t2)[:2] == ["view_cart", "search_restaurants"]
     calls = named(t2, "tool_call")
-    search = calls[3]
+    search = calls[1]
     assert search["name"] == "search_restaurants"
     args = search["arguments"]
     assert args["max_price"] == 300, "the model's ₹500 is clamped to the stated ₹300"
@@ -120,8 +118,8 @@ async def test_tangy_chat_replay(client: AsyncClient, seeded: AsyncEngine) -> No
 async def test_a_peanut_line_kept_by_additive_wording_is_refused_at_preview(
     client: AsyncClient, seeded: AsyncEngine
 ) -> None:
-    """'also' keeps the old cart for the model, but the server still rechecks every line
-    against the chat's "no peanuts" at preview: no confirmation for the Dabeli."""
+    """A dish the user put in the cart themselves stays, but the server still rechecks every
+    line against the chat's "no peanuts" at preview: no confirmation for the Dabeli."""
     u = await pune_user(client)
     await put(client, u, DABELI)
     llm = ScriptedLLM([tool("add_to_cart", dish_id=PANI_PURI), tool("preview_order"), say("x")])
@@ -177,8 +175,7 @@ async def test_another_restaurant_during_an_edit_asks_and_yes_replaces(
     add = named(asked, "tool_call")[0]
     assert add["arguments"]["replace_cart"] is False and "replace_cart" in add["injected"]
     assert text_of(asked) == (
-        "That dish (Rasmalai) is from Chaat Point 23; your cart is from Masala Kitchen 17. "
-        "Replace your cart with it?"
+        "Your cart has 1 dish from Masala Kitchen 17. Replace it with Rasmalai from Chaat Point 23?"
     )
     assert done(asked)["outcome"] == "asked_question"
     assert await cart_of(client, u) == {CHOLE: 1}
@@ -208,3 +205,119 @@ async def test_a_no_to_replacing_goes_back_to_the_model(
     assert names(kept) == ["preview_order"], "an answer, not a new request: nothing cleared"
     assert await cart_of(client, u) == {CHOLE: 1}
     assert done(kept)["outcome"] == "awaiting_confirmation"
+
+
+# --- Confirm / Add to cart / Change: a suggestion is in the cart only once the user says so ---
+
+
+async def test_add_to_cart_keeps_the_suggestion_across_chats(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await pune_user(client)
+    llm = ScriptedLLM([tool("add_to_cart", dish_id=CHOLE), tool("preview_order")])
+    genie = Genie(llm, InMemorySaver())
+    shown = await run(genie, u, "t1", "chole bhature from masala kitchen")
+    confirm = named(shown, "confirmation_required")[0]
+    assert confirm["in_cart"] is False, "the web app offers Add to cart"
+    assert '"add to cart" to keep it for later' in text_of(shown)
+
+    calls_before = len(llm.calls)
+    kept = await run(genie, u, "t1", "add to cart")  # the button sends these words
+    assert len(llm.calls) == calls_before, "no model call"
+    assert done(kept)["outcome"] == "carted" and not done(kept)["awaiting_reply"]
+    assert text_of(kept) == (
+        "Added to your cart: 1 × Chole Bhature (Special) = ₹286. "
+        'Anything else? Say "checkout" when you want to order it.'
+    )
+    assert named(kept, "cart_updated")[-1]["cart"]["items"][0]["dish_id"] == CHOLE
+    assert await orders_of(seeded, u) == []
+
+    # A new chat: the kept dish is the user's, so nothing is taken back.
+    llm.steps = [tool("search_restaurants", query="dessert"), say("Here are some.")]
+    later = await run(genie, u, "t2", "want a dessert")
+    assert names(later) == ["view_cart", "search_restaurants"]
+    assert await cart_of(client, u) == {CHOLE: 1}
+    assert "Chole Bhature" in llm.calls[-2][0][0]["content"], "the model knows the cart"
+
+    # "checkout" orders the kept cart: the card shows it is all in the cart already.
+    llm.steps = [tool("preview_order")]
+    out = await run(genie, u, "t2", "checkout")
+    confirm = named(out, "confirmation_required")[0]
+    assert confirm["in_cart"] is True
+    assert done(await run(genie, u, "t2", "yes"))["outcome"] == "placed"
+    assert await cart_of(client, u) == {}
+
+
+async def test_a_suggestion_left_in_another_chat_is_taken_back(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await pune_user(client)
+    llm = ScriptedLLM([tool("add_to_cart", dish_id=CHOLE), tool("preview_order")])
+    genie = Genie(llm, InMemorySaver())
+    await run(genie, u, "t1", "chole bhature from masala kitchen")
+    assert await cart_of(client, u) == {CHOLE: 1}
+
+    # The user opens a new chat without answering: the old suggestion is not theirs.
+    llm.steps = [tool("search_restaurants", query="dessert"), say("Here are some.")]
+    later = await run(genie, u, "t2", "want a dessert")
+    assert names(later) == ["view_cart", "add_to_cart", "search_restaurants"]
+    assert await cart_of(client, u) == {}
+    assert named(later, "cart_updated")[-1]["cart"]["items"] == []
+
+
+async def test_only_genies_suggestion_is_taken_back(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    """Dishes the user adds elsewhere (the web app, another MCP client) are never removed:
+    declining takes back exactly what Genie added."""
+    u = await pune_user(client)
+    await put(client, u, CHOLE)  # the user's own
+    llm = ScriptedLLM([tool("add_to_cart", dish_id=CHOLE), tool("preview_order")])
+    genie = Genie(llm, InMemorySaver())
+    await run(genie, u, "t", "one more chole bhature")
+    assert await cart_of(client, u) == {CHOLE: 2}
+    await put(client, u, KADAI)  # added in the web app while the suggestion is shown
+    declined = await run(genie, u, "t", "no")
+    assert text_of(declined) == (
+        "Okay, I have not placed the order. Your cart still has "
+        "1 × Chole Bhature (Special) + 1 × Kadai Paneer (Special) = ₹514."
+    )
+    assert await cart_of(client, u) == {CHOLE: 1, KADAI: 1}
+
+
+async def test_asking_for_the_cart_in_words_adds_without_asking_to_confirm(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await pune_user(client)
+    llm = ScriptedLLM([tool("add_to_cart", dish_id=KADAI), tool("preview_order")])
+    genie = Genie(llm, InMemorySaver())
+    events = await run(genie, u, "t", "add a kadai paneer from masala kitchen to my cart")
+    assert "preview_order" in names(events), "the server still checked every line"
+    assert not named(events, "confirmation_required")
+    assert done(events)["outcome"] == "carted"
+    assert text_of(events).startswith("Added to your cart: 1 × Kadai Paneer")
+    assert await cart_of(client, u) == {KADAI: 1}
+
+    # A later decline of another suggestion keeps it.
+    llm.steps = [tool("add_to_cart", dish_id=CHOLE), tool("preview_order")]
+    await run(genie, u, "t", "and a chole bhature")
+    assert await cart_of(client, u) == {KADAI: 1, CHOLE: 1}
+    await run(genie, u, "t", "no")
+    assert await cart_of(client, u) == {KADAI: 1}
+
+
+async def test_add_to_cart_at_the_second_confirmation(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await pune_user(client)
+    llm = ScriptedLLM(
+        [tool("add_to_cart", dish_id=KADAI, quantity=10, mode="set"), tool("preview_order")]
+    )
+    genie = Genie(llm, InMemorySaver())
+    await run(genie, u, "t", "10 kadai paneer from masala kitchen")
+    second = await run(genie, u, "t", "yes")
+    assert done(second)["outcome"] == "awaiting_high_value_confirmation"
+    kept = await run(genie, u, "t", "just put it in my cart for now")
+    assert done(kept)["outcome"] == "carted"
+    assert await cart_of(client, u) == {KADAI: 10}
+    assert await orders_of(seeded, u) == []

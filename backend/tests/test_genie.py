@@ -162,7 +162,7 @@ async def test_intent_1_orders_only_after_yes(client: AsyncClient, seeded: Async
     assert (search["max_price"], search["max_eta_min"], search["spice_min"]) == (300, 30, 3)
     assert calls[2]["arguments"]["max_total"] == 300
     assert all(r["ok"] for r in named(first_turn, "tool_result"))
-    assert named(first_turn, "cart_updated")
+    assert not named(first_turn, "cart_updated"), "a suggestion is not the user's cart yet"
     confirm = named(first_turn, "confirmation_required")[0]
     assert confirm["total"] <= 300 and confirm["eta_min"] <= 30 and not confirm["high_value"]
     assert done(first_turn) == {
@@ -201,9 +201,13 @@ async def test_no_means_nothing_is_ordered(client: AsyncClient, seeded: AsyncEng
     await run(genie, u, "t", "dinner please")
     reply = await run(genie, u, "t", "no")
     assert done(reply)["outcome"] == "declined" and not done(reply)["awaiting_reply"]
+    assert text_of(reply) == (
+        "Okay, I have not placed the order, and nothing was added to your cart."
+    )
     assert await orders_of(seeded, u) == []
     cart = (await client.get("/api/cart", headers=u.headers)).json()
-    assert cart["items"], "the cart is kept"
+    assert cart["items"] == [], "the declined suggestion leaves the cart"
+    assert named(reply, "cart_updated")[-1]["cart"]["items"] == []
 
 
 async def test_a_yes_with_more_words_is_a_new_request(
@@ -489,26 +493,29 @@ async def test_live_chat_replay(client: AsyncClient, seeded: AsyncEngine) -> Non
     assert preview["arguments"]["max_total"] == 1000 and "max_total" in preview["injected"]
     assert done(t4)["outcome"] == "awaiting_confirmation"
 
-    # 5. "add to cart" goes to the model, which previews again.
-    llm.steps = [tool("preview_order", max_total=500)]
+    # 5. "add to cart" keeps the Chole Bhature in the cart without ordering it: no model call.
+    calls_before = len(llm.calls)
     t5 = await run(genie, u, "t", "add to cart")
-    assert done(t5)["outcome"] == "awaiting_confirmation"
+    assert done(t5)["outcome"] == "carted"
+    assert text_of(t5).startswith("Added to your cart: 1 × Chole Bhature")
+    assert len(llm.calls) == calls_before
+    assert await cart_of(client, u) == {CHOLE: 1}
+    assert named(t5, "cart_updated")[-1]["cart"]["items"][0]["dish_id"] == CHOLE
 
-    # 6. Kadai Paneer joins the cart once, and ₹514 is within the ₹1,000 just stated.
-    #    The script repeats the live model's retries; none of them is needed any more.
+    # 6. Kadai Paneer joins the cart once. The script repeats the live model's retries; none
+    #    of them is needed any more.
     llm.steps = [
         tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True),
-        tool("preview_order", max_total=500),
+        tool("preview_order"),
         *[tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True) for _ in range(5)],
     ]
-    # "order X" opens a new order even with a preview pending: the Chole Bhature is cleared
-    # first (and said so), so the Kadai Paneer is never mixed into the old order.
+    # The Chole Bhature the user kept stays: the Kadai Paneer joins it.
     t6 = await run(genie, u, "t", "order kadai paneer from masala kitchen")
     assert done(t6)["outcome"] == "awaiting_confirmation"
-    assert text_of(t6).startswith("I cleared 1 × Chole Bhature")
     confirm = named(t6, "confirmation_required")[-1]
-    assert {it["dish_id"]: it["quantity"] for it in confirm["items"]} == {KADAI: 1}
-    assert await cart_of(client, u) == {KADAI: 1}
+    assert {it["dish_id"]: it["quantity"] for it in confirm["items"]} == {CHOLE: 1, KADAI: 1}
+    assert confirm["in_cart"] is False, "the Kadai Paneer is only suggested"
+    assert await cart_of(client, u) == {CHOLE: 1, KADAI: 1}
     assert len(await orders_of(seeded, u)) == 1
 
 
@@ -609,17 +616,10 @@ async def test_declining_a_preview_drops_its_budget(
     first_turn = await run(genie, u, "t", "chole bhature under 400, no peanuts")
     assert named(first_turn, "tool_call")[-1]["arguments"]["max_total"] == 400
     assert done(await run(genie, u, "t", "no"))["outcome"] == "declined"
+    assert await cart_of(client, u) == {}, "the declined suggestion left the cart"
     llm.steps = [tool("search_restaurants", query="paneer"), say("Here are some.")]
     later = await run(genie, u, "t", "show me paneer dishes")
-    # A new request: the declined Chole Bhature left in the cart is cleared first, and said so.
-    assert [c["name"] for c in named(later, "tool_call")] == [
-        "view_cart",
-        "add_to_cart",
-        "search_restaurants",
-    ]
-    assert text_of(later).startswith(
-        "I cleared 1 × Chole Bhature (Special) left in your cart from before."
-    )
+    assert [c["name"] for c in named(later, "tool_call")] == ["view_cart", "search_restaurants"]
     args = named(later, "tool_call")[-1]["arguments"]
     assert "max_price" not in args, "the declined order's budget is gone"
     assert args["exclude_allergens"] == ["peanut"], "allergens last for the whole chat"
@@ -697,7 +697,7 @@ async def test_sse_stream_and_agent_runs(
     first_turn = await sse(client, u, INTENT_1)
     kinds = [e for e, _ in first_turn]
     assert kinds[:2] == ["tool_call", "tool_result"]
-    for kind in ("cart_updated", "confirmation_required", "token"):
+    for kind in ("confirmation_required", "token"):
         assert kind in kinds
     assert kinds[-1] == "done" and "_usage" not in kinds
     usage = done(first_turn)["usage"]  # the evals read cost from here
@@ -783,3 +783,43 @@ async def test_a_chat_survives_a_restart(client: AsyncClient, seeded: AsyncEngin
         placed = await run(Genie(ScriptedLLM([]), saver, settings), u, "t", "yes")
     assert done(placed)["outcome"] == "placed"
     assert len(await orders_of(seeded, u)) == 1
+
+
+# --- After an order is placed -----------------------------------------------------------------
+
+
+def cancel_latest(messages: list[Message], _: Any) -> LLMReply:
+    return tool("cancel_order", order_id=last_tool(messages)["order_id"])
+
+
+async def test_cancel_that_order_after_placing_cancels_it(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    """It used to be taken for a vague food request: "Any cuisine or dish in mind?"."""
+    u = await make_user(client)
+    suggest = [tool("search_restaurants", limit=1), add_first_dish(), tool("preview_order")]
+    llm = ScriptedLLM(
+        [*suggest, tool("track_order"), cancel_latest, say("Your order is cancelled.")]
+    )
+    genie = Genie(llm, InMemorySaver())
+    await run(genie, u, "t", "dinner please")
+    await run(genie, u, "t", "yes")
+    events = await run(genie, u, "t", "please cancel that order")
+    assert text_of(events) == "Your order is cancelled."
+    assert [o.status for o in await orders_of(seeded, u)] == ["CANCELLED"]
+
+
+async def test_cancel_at_a_preview_leaves_the_earlier_order_alone(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await make_user(client)
+    suggest = [tool("search_restaurants", limit=1), add_first_dish(), tool("preview_order")]
+    llm = ScriptedLLM([*suggest, *suggest])
+    genie = Genie(llm, InMemorySaver())
+    await run(genie, u, "t", "dinner please")
+    await run(genie, u, "t", "yes")
+    await run(genie, u, "t", "I want a dessert")
+    calls = len(llm.calls)
+    events = await run(genie, u, "t", "please cancel that order")
+    assert done(events)["outcome"] == "declined" and len(llm.calls) == calls
+    assert [o.status for o in await orders_of(seeded, u)] == ["PLACED"]

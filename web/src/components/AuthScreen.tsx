@@ -4,7 +4,7 @@ import { DIET_LABELS, type CityInfo, type TokenOut } from "../types";
 import { AllergenPicker, allergenWords } from "./AllergenPicker";
 import { Button, ErrorNote, Field, inputClass } from "./ui";
 
-export function AuthScreen({ onSignedIn }: { onSignedIn: () => void }) {
+export function AuthScreen({ onSignedIn, forGroup = false }: { onSignedIn: () => void; forGroup?: boolean }) {
   const [mode, setMode] = useState<"login" | "signup">("login");
   const [cities, setCities] = useState<CityInfo[]>([]);
   const [email, setEmail] = useState("");
@@ -59,6 +59,11 @@ export function AuthScreen({ onSignedIn }: { onSignedIn: () => void }) {
             🍛
           </div>
           <h1 className="mt-2 text-2xl font-semibold text-stone-900">Twiggy Genie</h1>
+          {forGroup && (
+            <p className="my-2 rounded-lg bg-brand-50 px-3 py-2 text-sm text-brand-700 ring-1 ring-brand-100">
+              Log in or sign up to join your friend's group order.
+            </p>
+          )}
           <p className="text-sm text-stone-500">Tell Genie what you feel like eating. It never orders without your yes.</p>
         </div>
 

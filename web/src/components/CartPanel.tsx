@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { errorMessage, get, post } from "../api";
-import type { Cart, CartLine, Confirmation, Order } from "../types";
+import type { Cart, CartLine, Confirmation, Group, Order } from "../types";
+import { RecentCartButton } from "./RecentCart";
 import { Button, Chip, ErrorNote } from "./ui";
 
 function Lines({ items }: { items: CartLine[] }) {
@@ -21,16 +22,19 @@ function Lines({ items }: { items: CartLine[] }) {
   );
 }
 
-/** The real preview Genie asked about. Confirm sends "yes"; Change hands back to the chat. */
+/** The real preview Genie suggested. Confirm sends "yes" (order it); Add to cart sends "add to
+ * cart" (keep it in the cart, order nothing); Change hands back to the chat. */
 export function ConfirmCard({
   c,
   onConfirm,
+  onAddToCart,
   onChange,
   disabled,
   compact = false,
 }: {
   c: Confirmation;
   onConfirm: () => void;
+  onAddToCart: () => void;
   onChange: () => void;
   disabled: boolean;
   compact?: boolean;
@@ -71,6 +75,11 @@ export function ConfirmCard({
         <Button className="flex-1" onClick={onConfirm} disabled={disabled} data-testid="confirm-button">
           {second ? `Yes, place ${c.total_display}` : "Confirm"}
         </Button>
+        {!c.in_cart && (
+          <Button variant="secondary" onClick={onAddToCart} disabled={disabled} data-testid="add-to-cart-button">
+            Add to cart
+          </Button>
+        )}
         <Button variant="secondary" onClick={onChange} disabled={disabled} data-testid="change-button">
           Change
         </Button>
@@ -161,20 +170,52 @@ export function OrderCard({ initial, onChange }: { initial: Order; onChange?: (o
   );
 }
 
+/** Starts a group order with this cart's dishes as the host's own. The cart itself stays. */
+function StartGroupButton({ cart, disabled }: { cart: Cart; disabled: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function start() {
+    setBusy(true);
+    setError(null);
+    try {
+      const g = await post<Group>("/api/groups", {
+        restaurant_id: cart.restaurant_id,
+        items: cart.items.map((i) => ({ dish_id: i.dish_id, quantity: i.quantity })),
+      });
+      window.location.hash = `group=${g.code}`;
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Button variant="secondary" className="w-full" onClick={start} disabled={disabled || busy} data-testid="start-group">
+        Start group order
+      </Button>
+      {error && <ErrorNote>{error}</ErrorNote>}
+    </>
+  );
+}
+
 export function CartPanel({
   cart,
   confirmation,
   orders,
   busy,
   onConfirm,
+  onAddToCart,
   onChange,
+  onCartRestored,
 }: {
   cart: Cart | null;
   confirmation: Confirmation | null;
   orders: Order[];
   busy: boolean;
   onConfirm: () => void;
+  onAddToCart: () => void;
   onChange: () => void;
+  onCartRestored: (cart: Cart) => void;
 }) {
   const empty = !cart || cart.items.length === 0;
   return (
@@ -196,12 +237,14 @@ export function CartPanel({
                 {cart!.total_display}
               </span>
             </div>
+            <StartGroupButton cart={cart!} disabled={busy || confirmation !== null} />
           </>
         )}
+        <RecentCartButton cart={cart} disabled={busy} onRestored={onCartRestored} />
       </section>
 
       {confirmation && (
-        <ConfirmCard c={confirmation} onConfirm={onConfirm} onChange={onChange} disabled={busy} />
+        <ConfirmCard c={confirmation} onConfirm={onConfirm} onAddToCart={onAddToCart} onChange={onChange} disabled={busy} />
       )}
 
       {orders.length > 0 && (

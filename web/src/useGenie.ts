@@ -102,5 +102,8 @@ export function useGenie(onCart: (cart: Cart) => void) {
     setConfirmation(null);
   }, []);
 
-  return { messages, threadId, busy, confirmation, orders, setOrders, send, newChat };
+  /** The cart changed outside the chat (e.g. restored): a pending preview no longer matches. */
+  const dismissConfirmation = useCallback(() => setConfirmation(null), []);
+
+  return { messages, threadId, busy, confirmation, orders, setOrders, send, newChat, dismissConfirmation };
 }

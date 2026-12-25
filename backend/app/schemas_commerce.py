@@ -1,5 +1,6 @@
 """Commerce request/response models. Money goes out as whole rupees plus a display string."""
 
+import uuid
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -103,7 +104,8 @@ class CartAddIn(BaseModel):
     replace_cart: bool = Field(
         False,
         description="Only when the dish is from ANOTHER restaurant: empty the cart first. "
-        "Never removes dishes from the same restaurant (use mode=set, quantity=0 for that).",
+        "Accepted only after this switch was refused once (CART_RESTAURANT_MISMATCH) and the "
+        "user agreed. Never removes dishes from the same restaurant (use mode=set, quantity=0).",
     )
     exclude_allergens: AllergenWords = Field(
         default=[], description="Allergens stated in chat, added to the profile's for this call"
@@ -131,6 +133,59 @@ class CartOut(BaseModel):
     total_display: str
     eta_min: int | None
     version: int
+
+
+# --- Recent cart (restore with one tap) -----------------------------------------------------
+
+
+class RecentLine(BaseModel):
+    dish_id: str
+    name: str
+    quantity: int
+    unit_price: Rupees = Field(description="Today's price")
+    line_total: Rupees
+    line_total_display: str
+    restorable: bool
+    reason: str | None = Field(description="Why it cannot be restored, when restorable=false")
+
+
+class RecentCart(BaseModel):
+    """The newest of the user's last replaced cart and their last order."""
+
+    key: str = Field(description="Pass to restore, so it restores exactly what was shown")
+    source: Literal["replaced_cart", "order"]
+    at: datetime
+    order_id: str | None
+    order_status: str | None
+    restaurant_id: str
+    restaurant_name: str
+    items: list[RecentLine]
+    restorable_count: int
+    total: Rupees = Field(description="Of the restorable lines, at today's prices")
+    total_display: str
+
+
+class RecentOut(BaseModel):
+    recent: RecentCart | None
+
+
+class RestoreIn(BaseModel):
+    key: Annotated[str, Field(max_length=80)]
+
+
+class SkippedLine(BaseModel):
+    dish_id: str
+    name: str
+    reason: str
+
+
+class RestoreOut(BaseModel):
+    cart: CartOut
+    restored: int
+    skipped: list[SkippedLine]
+    saved_previous: bool = Field(
+        description="The cart that was there is now the recent cart, so it can be restored back"
+    )
 
 
 # --- Orders ---------------------------------------------------------------------------------
@@ -238,3 +293,65 @@ class UsualsOut(BaseModel):
         "allergens (or the diet / exclude_allergens passed with this call)"
     )
     note: str | None = None
+
+
+# --- Suggestions ----------------------------------------------------------------------------
+
+
+class SuggestedDish(BaseModel):
+    dish_id: str
+    name: str
+    restaurant_name: str
+    price_display: str
+    message: str = Field(description="What to send Genie to ask for this dish")
+
+
+class SuggestionsOut(BaseModel):
+    headline: str = Field(description='E.g. "Good evening! It\'s raining in Mumbai."')
+    slot: Literal["breakfast", "lunch", "snack", "dinner", "late_night"]
+    weather: Literal["rain", "hot", "cold", "normal"]
+    dishes: list[SuggestedDish] = Field(description="At most 3, best fit first")
+
+
+# --- Group orders ---------------------------------------------------------------------------
+
+
+class GroupItemIn(BaseModel):
+    dish_id: Annotated[str, Field(pattern=r"^[Dd]\d{4}$", description="Like D0001")]
+    quantity: Annotated[int, Field(ge=0, le=10, description="How many in total; 0 removes it")]
+
+
+class GroupCreateIn(BaseModel):
+    restaurant_id: Annotated[str, Field(max_length=8)]
+    items: Annotated[list[GroupItemIn], Field(max_length=50)] = []
+
+
+class GroupMemberOut(BaseModel):
+    member_id: uuid.UUID
+    name: str
+    is_you: bool
+    is_host: bool
+    items: list[CartLine]
+    subtotal_display: str
+
+
+class GroupOrderStatus(BaseModel):
+    status: str
+    minutes_remaining: int | None
+
+
+class GroupOut(BaseModel):
+    code: str
+    status: Literal["OPEN", "LOCKED", "ORDERED", "CANCELLED", "EXPIRED"]
+    joined: bool = Field(description="False: only the fields up to expires_at are filled in")
+    is_host: bool
+    host_name: str
+    restaurant_id: str
+    restaurant_name: str
+    expires_at: datetime
+    members: list[GroupMemberOut] = []
+    item_count: int = 0
+    total: Rupees = 0
+    total_display: str = "₹0"
+    eta_min: int | None = Field(None, description="To the host's address")
+    order: GroupOrderStatus | None = None

@@ -15,12 +15,17 @@ from app.schemas_commerce import (
     PlaceIn,
     PreviewIn,
     PreviewOut,
+    RecentOut,
+    RestoreIn,
+    RestoreOut,
     SearchParams,
     SearchResult,
+    SuggestionsOut,
     UsualsOut,
     UsualsParams,
 )
 from app.services import cart, catalog, orders, usuals
+from app.services import suggestions as suggest
 
 router = APIRouter()
 
@@ -46,6 +51,13 @@ async def menu(
     )
 
 
+@router.get("/suggestions", tags=["restaurants"])
+async def suggestions(ctx: Ctx, session: Session) -> SuggestionsOut:
+    """Up to 3 dishes for the time of day and the weather in the user's city. All are safe for
+    the profile, within its budget and orderable now."""
+    return await suggest.suggestions(session, ctx)
+
+
 # --- Cart -----------------------------------------------------------------------------------
 
 
@@ -58,7 +70,32 @@ async def view_cart(ctx: Ctx, session: Session) -> CartOut:
 
 @router.post("/cart/items", tags=["cart"])
 async def add_to_cart(body: CartAddIn, ctx: Ctx, session: Session) -> CartOut:
-    out = await cart.add_item(session, ctx, body)
+    """Add, set or remove a dish. A dish from another restaurant than the cart's is refused
+    once (CART_RESTAURANT_MISMATCH, with the question to ask the user); after the user agrees,
+    the same call with replace_cart=true empties the cart, which is kept as the recent cart."""
+    try:
+        out = await cart.add_item(session, ctx, body)
+    except AppError as exc:
+        if exc.code == cart.REPLACE_CHALLENGE_CODE:
+            await session.commit()  # keep the challenge: replace_cart=true then counts
+        raise
+    await session.commit()
+    return out
+
+
+@router.get("/cart/recent", tags=["cart"])
+async def recent_cart(ctx: Ctx, session: Session) -> RecentOut:
+    """The newest of the user's last replaced cart and their last order, with each dish
+    re-checked against today's profile, availability and prices."""
+    return await cart.recent(session, ctx)
+
+
+@router.post("/cart/recent/restore", tags=["cart"])
+async def restore_recent_cart(body: RestoreIn, ctx: Ctx, session: Session) -> RestoreOut:
+    """Put the recent cart shown (by its key) into the cart. The cart that was there becomes
+    the recent cart, so restoring again switches back. Unsafe or unavailable dishes are
+    skipped and listed."""
+    out = await cart.restore_recent(session, ctx, body.key)
     await session.commit()
     return out
 

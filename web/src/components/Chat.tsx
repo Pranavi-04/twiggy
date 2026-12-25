@@ -1,6 +1,8 @@
-import { useEffect, useRef, type FormEvent, type RefObject } from "react";
-import type { ChatMessage, Confirmation, RepeatOption, TraceItem } from "../types";
+import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
+import { get } from "../api";
+import type { ChatMessage, Confirmation, RepeatOption, Suggestions, TraceItem } from "../types";
 import { ConfirmCard } from "./CartPanel";
+import { useMic } from "../useVoice";
 import { OrderStatusCards } from "./OrderStatusCards";
 import { Button, Chip } from "./ui";
 
@@ -9,6 +11,55 @@ const EXAMPLES = [
   "Paneer biryani for two",
   "A light Jain lunch",
 ];
+
+const SUGGESTION_CLASS =
+  "rounded-lg bg-white px-3 py-2 text-left text-sm text-stone-700 ring-1 ring-stone-200 hover:bg-stone-50";
+
+/** The empty chat: dishes for the time of day and the weather, or fixed examples when there
+ *  are none (or the call fails). Mounted per empty chat, so each new chat loads fresh ones. */
+function Welcome({ onSend }: { onSend: (text: string) => void }) {
+  const [suggestions, setSuggestions] = useState<Suggestions | null>(null);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    let live = true;
+    get<Suggestions>("/api/suggestions")
+      .then((s) => live && setSuggestions(s))
+      .catch(() => {})
+      .finally(() => live && setLoading(false));
+    return () => {
+      live = false;
+    };
+  }, []);
+  return (
+    <div className="mx-auto max-w-md space-y-4 pt-10 text-center">
+      {suggestions && <p className="text-sm font-medium text-brand-700">{suggestions.headline}</p>}
+      <p className="text-lg font-medium text-stone-800">What would you like to eat?</p>
+      <p className="text-sm text-stone-500">
+        Genie suggests dishes with a preview. Confirm to order, or add them to your cart for later. Nothing is
+        ordered until you confirm.
+      </p>
+      {!loading && (
+        <div className="flex flex-col gap-2" data-testid="suggestions">
+          {suggestions?.dishes.length
+            ? suggestions.dishes.map((d) => (
+                <button key={d.dish_id} type="button" onClick={() => onSend(d.message)} className={SUGGESTION_CLASS}>
+                  <span className="flex justify-between gap-3">
+                    <span className="font-medium text-stone-900">{d.name}</span>
+                    <span className="tabular-nums">{d.price_display}</span>
+                  </span>
+                  <span className="text-xs text-stone-500">{d.restaurant_name}</span>
+                </button>
+              ))
+            : EXAMPLES.map((ex) => (
+                <button key={ex} type="button" onClick={() => onSend(ex)} className={SUGGESTION_CLASS}>
+                  {ex}
+                </button>
+              ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function argText(v: unknown): string {
   if (Array.isArray(v)) return v.join(", ");
@@ -144,7 +195,16 @@ function Bubble({
         {isLast && !!m.repeatOptions?.length && (
           <RepeatCards options={m.repeatOptions} disabled={busy} onPick={(n) => onSend(String(n))} />
         )}
-        {live && <ConfirmCard c={m.confirmation!} onConfirm={onConfirm} onChange={onChange} disabled={busy} compact />}
+        {live && (
+          <ConfirmCard
+            c={m.confirmation!}
+            onConfirm={onConfirm}
+            onAddToCart={() => onSend("add to cart")}
+            onChange={onChange}
+            disabled={busy}
+            compact
+          />
+        )}
         {m.order && (
           <>
             <p className="rounded-lg bg-green-50 px-3 py-2 text-green-800 ring-1 ring-green-200">
@@ -187,9 +247,29 @@ export function Chat({
     end.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages]);
 
+  // Speech never confirms an order: while Genie waits for a yes (or a failed turn leaves that
+  // unclear), the words only fill the box and the user taps Send or Confirm.
+  const last = messages[messages.length - 1];
+  const holdSpeech = Boolean(pending || last?.error);
+  const [heard, setHeard] = useState(false);
+  const mic = useMic({
+    onText: setInput,
+    onDone: (text) => {
+      if (holdSpeech || busy) {
+        setHeard(true);
+        inputRef.current?.focus();
+      } else {
+        onSend(text);
+        setInput("");
+      }
+    },
+  });
+
   function submit(e: FormEvent) {
     e.preventDefault();
     if (!input.trim() || busy) return;
+    mic.cancel();
+    setHeard(false);
     onSend(input);
     setInput("");
   }
@@ -197,26 +277,7 @@ export function Chat({
   return (
     <section className="flex h-full flex-col" aria-label="Chat with Genie">
       <div className="flex-1 space-y-4 overflow-y-auto p-4" aria-live="polite">
-        {messages.length === 0 && (
-          <div className="mx-auto max-w-md space-y-4 pt-10 text-center">
-            <p className="text-lg font-medium text-stone-800">What would you like to eat?</p>
-            <p className="text-sm text-stone-500">
-              Genie searches, fills your cart and shows you a preview. Nothing is ordered until you confirm.
-            </p>
-            <div className="flex flex-col gap-2">
-              {EXAMPLES.map((ex) => (
-                <button
-                  key={ex}
-                  type="button"
-                  onClick={() => onSend(ex)}
-                  className="rounded-lg bg-white px-3 py-2 text-left text-sm text-stone-700 ring-1 ring-stone-200 hover:bg-stone-50"
-                >
-                  {ex}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        {messages.length === 0 && <Welcome onSend={onSend} />}
         {messages.map((m, i) => (
           <Bubble
             key={m.id}
@@ -231,6 +292,11 @@ export function Chat({
         ))}
         <div ref={end} />
       </div>
+      {(mic.error || (heard && input && holdSpeech)) && (
+        <p role="status" className="border-t border-stone-200 bg-white px-3 pt-2 text-xs text-stone-600" data-testid="voice-note">
+          {mic.error ?? "Check what I heard, then tap Send."}
+        </p>
+      )}
       <form onSubmit={submit} className="flex items-end gap-2 border-t border-stone-200 bg-white p-3">
         <label htmlFor="chat-input" className="sr-only">
           Message Genie
@@ -241,13 +307,30 @@ export function Chat({
           data-testid="chat-input"
           rows={1}
           className="max-h-32 min-h-10 flex-1 resize-none rounded-lg border border-stone-300 px-3 py-2 text-sm focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 focus:outline-none"
-          placeholder={pending ? 'Reply "yes" to order, or ask for a change…' : "e.g. something spicy under ₹300"}
+          placeholder={mic.listening ? "Listening…" : pending ? 'Reply "yes" to order, or ask for a change…' : "e.g. something spicy under ₹300"}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) submit(e);
           }}
         />
+        {mic.supported && (
+          <Button
+            variant="secondary"
+            className={mic.listening ? "animate-pulse ring-2 ring-red-500" : ""}
+            onClick={() => {
+              setHeard(false);
+              mic.toggle();
+            }}
+            disabled={busy}
+            aria-pressed={mic.listening}
+            aria-label={mic.listening ? "Stop listening" : "Speak"}
+            title="Speak in English or Hinglish. Your browser may send the audio to its own speech service."
+            data-testid="mic-button"
+          >
+            <span aria-hidden>🎤</span>
+          </Button>
+        )}
         <Button type="submit" disabled={busy || !input.trim()} data-testid="send-button">
           {busy ? "…" : "Send"}
         </Button>

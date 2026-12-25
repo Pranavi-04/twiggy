@@ -12,7 +12,15 @@ ALLERGENS: frozenset[str] = frozenset(
 
 # Words users and dish names use, mapped to the dataset vocabulary.
 _KEYWORDS: dict[str, tuple[str, ...]] = {
-    "peanut": ("peanut", "peanuts", "groundnut", "moongphali", "mungfali"),
+    "peanut": (
+        "peanut",
+        "peanuts",
+        "groundnut",
+        "moongphali",
+        "moongfali",
+        "mungphali",
+        "mungfali",
+    ),
     "tree_nut": (
         "cashew",
         "kaju",
@@ -30,6 +38,8 @@ _KEYWORDS: dict[str, tuple[str, ...]] = {
     "dairy": (
         "dairy",
         "milk",
+        "doodh",
+        "dudh",
         "paneer",
         "ghee",
         "butter",

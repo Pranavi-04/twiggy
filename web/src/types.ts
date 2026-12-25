@@ -82,6 +82,81 @@ export interface Cart {
   version: number;
 }
 
+/** GET /api/cart/recent: the newest of the last replaced cart and the last order. */
+export interface RecentLine {
+  dish_id: string;
+  name: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+  line_total_display: string;
+  restorable: boolean;
+  reason: string | null;
+}
+
+export interface RecentCart {
+  key: string;
+  source: "replaced_cart" | "order";
+  at: string;
+  order_id: string | null;
+  order_status: string | null;
+  restaurant_id: string;
+  restaurant_name: string;
+  items: RecentLine[];
+  restorable_count: number;
+  total: number;
+  total_display: string;
+}
+
+export interface RecentOut {
+  recent: RecentCart | null;
+}
+
+export interface RestoreOut {
+  cart: Cart;
+  restored: number;
+  skipped: { dish_id: string; name: string; reason: string }[];
+  saved_previous: boolean;
+}
+
+/** GET /api/suggestions: dishes for the time of day and the weather. */
+export interface Suggestions {
+  headline: string;
+  dishes: { dish_id: string; name: string; restaurant_name: string; price_display: string; message: string }[];
+}
+
+/** A dish on GET /api/restaurants/{id}/menu (the fields the group page uses). */
+export interface MenuDish {
+  id: string;
+  name: string;
+  price_display: string;
+  rating: number;
+  is_available: boolean;
+}
+
+/** GET /api/groups/{code}. Until you join, members is empty and the totals are 0. */
+export interface Group {
+  code: string;
+  status: "OPEN" | "LOCKED" | "ORDERED" | "CANCELLED" | "EXPIRED";
+  joined: boolean;
+  is_host: boolean;
+  host_name: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  members: {
+    member_id: string;
+    name: string;
+    is_you: boolean;
+    is_host: boolean;
+    items: CartLine[];
+    subtotal_display: string;
+  }[];
+  item_count: number;
+  total_display: string;
+  eta_min: number | null;
+  order: { status: string; minutes_remaining: number | null } | null;
+}
+
 export interface OrderEvent {
   status: string;
   at: string;
@@ -107,6 +182,8 @@ export interface Order {
 /** Genie's confirmation_required payload: built from the real preview, not by the model. */
 export interface Confirmation {
   stage: "confirm" | "high_value";
+  /** Everything shown is already in the user's cart (no "Add to cart" button). */
+  in_cart: boolean;
   restaurant_name: string | null;
   items: CartLine[];
   total: number;

@@ -567,8 +567,10 @@ async def test_a_repeat_starts_from_an_empty_cart(client: AsyncClient, seeded: A
 
     genie = Genie(ScriptedLLM([]), InMemorySaver())
     asked = await run(genie, u, "t", "the usual please")
-    text = tokens(asked)
-    assert text.startswith(f"I cleared 1 × {other.name} left in your cart from before.")
+    assert tokens(asked).startswith("Want to repeat a past order?")
+    assert not any(c["name"] == "add_to_cart" for c in named(asked, "tool_call")), (
+        "the user's own dish stays until they pick a repeat"
+    )
 
     # Something lands in the cart between the question and the yes: the repeat removes it.
     r = await client.post("/api/cart/items", headers=u.headers, json={"dish_id": other.id})
