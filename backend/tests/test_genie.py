@@ -783,3 +783,43 @@ async def test_a_chat_survives_a_restart(client: AsyncClient, seeded: AsyncEngin
         placed = await run(Genie(ScriptedLLM([]), saver, settings), u, "t", "yes")
     assert done(placed)["outcome"] == "placed"
     assert len(await orders_of(seeded, u)) == 1
+
+
+# --- After an order is placed -----------------------------------------------------------------
+
+
+def cancel_latest(messages: list[Message], _: Any) -> LLMReply:
+    return tool("cancel_order", order_id=last_tool(messages)["order_id"])
+
+
+async def test_cancel_that_order_after_placing_cancels_it(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    """It used to be taken for a vague food request: "Any cuisine or dish in mind?"."""
+    u = await make_user(client)
+    suggest = [tool("search_restaurants", limit=1), add_first_dish(), tool("preview_order")]
+    llm = ScriptedLLM(
+        [*suggest, tool("track_order"), cancel_latest, say("Your order is cancelled.")]
+    )
+    genie = Genie(llm, InMemorySaver())
+    await run(genie, u, "t", "dinner please")
+    await run(genie, u, "t", "yes")
+    events = await run(genie, u, "t", "please cancel that order")
+    assert text_of(events) == "Your order is cancelled."
+    assert [o.status for o in await orders_of(seeded, u)] == ["CANCELLED"]
+
+
+async def test_cancel_at_a_preview_leaves_the_earlier_order_alone(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    u = await make_user(client)
+    suggest = [tool("search_restaurants", limit=1), add_first_dish(), tool("preview_order")]
+    llm = ScriptedLLM([*suggest, *suggest])
+    genie = Genie(llm, InMemorySaver())
+    await run(genie, u, "t", "dinner please")
+    await run(genie, u, "t", "yes")
+    await run(genie, u, "t", "I want a dessert")
+    calls = len(llm.calls)
+    events = await run(genie, u, "t", "please cancel that order")
+    assert done(events)["outcome"] == "declined" and len(llm.calls) == calls
+    assert [o.status for o in await orders_of(seeded, u)] == ["PLACED"]

@@ -39,6 +39,21 @@ def wants_usual(text: str) -> bool:
     return bool(_USUAL.search(normalize(text)))
 
 
+# About an order already placed ("cancel that order", "where is my order", "order kahan hai").
+# It names no food, but it is not a vague food request either.
+_ABOUT_ORDER = re.compile(
+    r"\bcancel(?:led|lation)?\b|\btrack(?:ing)?\b"
+    r"|\b(?:where|when|status|kahan|kaha|kab)\b.*\b(?:order|food|delivery)\b"
+    r"|\b(?:order|food|delivery)\b.*\b(?:where|status|late|kahan|kaha|kab)\b",
+    re.I,
+)
+
+
+def about_placed_order(text: str) -> bool:
+    """True when the message asks to cancel or follow an order, not to choose food."""
+    return bool(_ABOUT_ORDER.search(text))
+
+
 def is_vague(text: str, vocabulary: frozenset[str]) -> bool:
     """True when the message names nothing to choose food by."""
     text = normalize(text)

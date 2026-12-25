@@ -9,7 +9,14 @@ from app.config import get_settings
 from app.genie.constraints import SessionConstraints, extract_constraints
 from app.genie.graph import classify_reply, guard_repeat_add, stop_text
 from app.genie.mcp_tools import inject, simplify_schema
-from app.genie.vague import asks_to_cart, edits_cart, is_cart_only, is_vague_edit, wants_to_add
+from app.genie.vague import (
+    about_placed_order,
+    asks_to_cart,
+    edits_cart,
+    is_cart_only,
+    is_vague_edit,
+    wants_to_add,
+)
 
 INTENTS = json.loads((get_settings().dataset_dir / "intents.json").read_text(encoding="utf-8"))
 
@@ -412,3 +419,36 @@ def test_is_cart_only(text: str, only: bool) -> None:
 )
 def test_asks_to_cart(text: str, asks: bool) -> None:
     assert asks_to_cart(text) is asks
+
+
+@pytest.mark.parametrize(
+    ("text", "about"),
+    [
+        ("please cancel that order", True),
+        ("cancel my order", True),
+        ("where is my order?", True),
+        ("what's the order status", True),
+        ("order kahan hai", True),
+        ("order cancel kar do", True),
+        ("something nice", False),
+        ("order something", False),
+        ("order from Spice House 7, whatever they recommend", False),
+    ],
+)
+def test_about_a_placed_order(text: str, about: bool) -> None:
+    assert about_placed_order(text) is about
+
+
+@pytest.mark.parametrize(
+    ("reply", "kind"),
+    [
+        ("please cancel that order", "no"),
+        ("Cancel it.", "no"),
+        ("no, cancel the order", "no"),
+        ("cancel the naan", "other"),
+        ("cancel that and get me a dosa", "other"),
+        ("don't cancel", "other"),
+    ],
+)
+def test_cancelling_a_preview_is_a_no(reply: str, kind: str) -> None:
+    assert classify_reply(reply) == kind

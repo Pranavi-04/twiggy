@@ -46,6 +46,7 @@ from app.genie.hinglish import has_hindi_script
 from app.genie.llm import LLM, Message
 from app.genie.mcp_tools import LLM_TOOLS, ToolResult, for_llm, inject
 from app.genie.vague import (
+    about_placed_order,
     asks_to_cart,
     is_cart_only,
     is_vague,
@@ -217,6 +218,13 @@ _NO = frozenset(
 )  # fmt: skip
 
 
+# "cancel that order" to a preview declines it. It must not reach the model, which could cancel
+# an earlier order instead.
+_CANCEL_THIS = re.compile(
+    r"(?:no )?(?:please )?cancel(?: (?:it|this|that|the|my))?(?: order)?(?: please)?"
+)
+
+
 def classify_reply(text: str) -> Literal["yes", "no", "other"]:
     """Strict: only a short affirmative, or a yes followed by nothing but consent words, counts
     as yes. Anything that adds or changes something is a new request."""
@@ -229,7 +237,7 @@ def classify_reply(text: str) -> Literal["yes", "no", "other"]:
     consent = _CONSENT_WORDS - {"do"} if words[:1] in (["haan"], ["han"]) else _CONSENT_WORDS
     if words and words[0] in _YES_LEAD and all(w in consent for w in words[1:]):
         return "yes"
-    if t in _NO:
+    if t in _NO or _CANCEL_THIS.fullmatch(t):
         return "no"
     return "other"
 
@@ -253,7 +261,9 @@ Rules:
   it), Add to cart (keep it without ordering) and Change. A suggestion stays in the cart only
   if the user picks Confirm or Add to cart.
 - When the user asks to check out or to order their cart, call preview_order.
-- Never say an order is placed, confirmed or on its way.
+- To cancel a placed order, call cancel_order with its id from this chat (or from track_order
+  for the latest order) and say what the tool answered. For its status, call track_order.
+- Never say an order is placed, confirmed or on its way unless a tool result says so.
 - add_to_cart adds to what is already in the cart (mode="add"): calling it again adds another
   copy. For "make it two" use mode="set"; to remove a dish use mode="set", quantity=0; to swap
   a dish, set the old one to 0, then add the new one. Do not use replace_cart: if a dish is
@@ -733,7 +743,7 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
         return Command(goto="agent", update=update)
     usual_asked = wants_usual(text)
     if not usual_asked:
-        if not is_vague(text, ctx.vocabulary):
+        if about_placed_order(text) or not is_vague(text, ctx.vocabulary):
             return Command(goto="agent", update=update)
         if items is None:
             cart = await _traced_call(ctx.gateway, "view_cart", {})
