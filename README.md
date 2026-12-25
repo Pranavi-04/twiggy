@@ -327,6 +327,11 @@ a plain "yes" to a confirmation built from the preview itself, and a second "yes
 - **Constraints from the chat.** "No peanuts", "under 300", "in 30 minutes" or "I'm vegetarian"
   are read deterministically from each message and added to every tool call. They only ever
   make the profile stricter.
+- **Hinglish.** Genie understands Hindi written in English letters ("mujhe kuch teekha chahiye,
+  peanut mat daalna, 300 ke andar") and replies in English. The rules for allergies, limits and
+  consent read it too ([hinglish.py](backend/app/genie/hinglish.py)). Hindi "do" also means
+  "two", so "haan do kar do" never places an order. For Hindi script, which the rules cannot
+  read, Genie asks for English letters rather than risk missing an allergy.
 - **Limits.** At most one clarifying question per request, and at most `GENIE_MAX_TOOL_ROUNDS`
   (8) tool rounds per message. Calls to `place_order` or to unknown tools are refused, never run.
 - **Vague requests get one question from the graph, before the model runs.** This covers a first

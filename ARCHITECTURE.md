@@ -263,6 +263,7 @@ START → extract_constraints → triage ─┬─▶ agent ⇄ tools ──▶ 
 | Decision | How |
 |---|---|
 | Constraints stated in chat | Parsed by rules ([constraints.py](backend/app/genie/constraints.py)): diet, allergens, budget ("under 1k", "₹1,000"), time, spice. Injected into every relevant tool call and marked "added by Genie" in the UI trace. The model cannot loosen them: a higher `max_price` from the model is clamped down, and `include_unsafe` is forced off |
+| Hinglish | [hinglish.py](backend/app/genie/hinglish.py) rewrites known phrases ("peanut mat daalna" → "no peanut") for the rule parsers only; the model gets the original words. Consent matches whole phrases, never rewritten text. Hindi script is refused with a request to retype |
 | Constraint lifetime | Diet and allergens last for the whole chat and only get stricter. Budget, time and spice belong to one order: a new value replaces the old, and all three reset when a new request starts |
 | New request or edit? | A pending preview means an edit ("make it two", "remove the naan", "add a coke"), unless the message opens like a fresh order ("want something tangy", "order X from Y"). A new request empties any leftover cart first and says so |
 | Vague requests | "Something nice" or a bare "change" gets exactly one question, built without calling the model. When the user has order history, the question offers their usual |

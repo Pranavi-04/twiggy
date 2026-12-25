@@ -21,6 +21,7 @@ from typing import Any
 
 from app.domain.allergens import normalize_allergen
 from app.domain.safety import DIET_STRICTNESS
+from app.genie.hinglish import normalize
 from app.services.catalog import spice_hint
 
 
@@ -203,6 +204,7 @@ def _rupees(amount: str) -> int:
 
 def extract_constraints(text: str) -> SessionConstraints:
     """Constraints stated in one user message. Unrelated text yields empty constraints."""
+    text = normalize(text)
     diet: str | None = None
     scrubbed = _NONVEG.sub(" ", text)  # "non veg" never means veg
     for name, pattern in _DIETS:

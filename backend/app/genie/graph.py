@@ -42,6 +42,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 
 from app.genie.constraints import SessionConstraints, extract_constraints
+from app.genie.hinglish import has_hindi_script
 from app.genie.llm import LLM, Message
 from app.genie.mcp_tools import LLM_TOOLS, ToolResult, for_llm, inject
 from app.genie.vague import (
@@ -59,6 +60,11 @@ RETRY_PREVIEW_CODES = frozenset({"CONFIRMATION_EXPIRED", "CART_CHANGED", "PRICE_
 # Errors made by the graph, not the server (a blocked tool, unparsable arguments). They do not
 # count toward "the same error twice", so the model gets a chance to correct itself.
 GRAPH_ERROR_CODES = frozenset({"TOOL_NOT_ALLOWED", "INVALID_ARGUMENT", "NOT_RUN"})
+# Genie's rules read only English letters, so an allergy written in Hindi script could be missed.
+SCRIPT_TEXT = (
+    "Sorry, I can't read Hindi script safely yet. Please type that in English letters, "
+    'for example "peanut mat daalna".'
+)
 EDIT_QUESTION = "What would you like to change: a dish, the quantity, or the restaurant?"
 
 log = logging.getLogger("twiggy.genie")
@@ -145,6 +151,20 @@ _YES = frozenset(
         "yes place it",
         "yes confirm",
         "ok place it",
+        # Hinglish, whole phrases only
+        "ji",
+        "ji haan",
+        "haan kar do",
+        "kar do",
+        "haan kardo",
+        "theek hai",
+        "thik hai",
+        "haan theek hai",
+        "haan thik hai",
+        "order kar do",
+        "haan order kar do",
+        "confirm kar do",
+        "haan confirm kar do",
     }
 )
 # A reply that opens with one of these and continues only with consent words is still a plain
@@ -188,8 +208,13 @@ _CONSENT_WORDS = frozenset(
     }
 )
 _NO = frozenset(
-    {"no", "n", "nope", "nah", "cancel", "don't", "dont", "stop", "not now", "nahi", "no thanks"}
-)
+    {
+        "no", "n", "nope", "nah", "cancel", "don't", "dont", "stop", "not now", "no thanks",
+        "nahi", "nahin", "nhi", "nahi ji", "ji nahi", "nahi chahiye", "abhi nahi", "rehne do",
+        "nahi rehne do", "mat karo", "mat karna", "nahi mat karo", "order mat karo",
+        "cancel kar do", "cancel karo",
+    }
+)  # fmt: skip
 
 
 def classify_reply(text: str) -> Literal["yes", "no", "other"]:
@@ -200,7 +225,9 @@ def classify_reply(text: str) -> Literal["yes", "no", "other"]:
     if t in _YES:
         return "yes"
     words = t.split()
-    if words and words[0] in _YES_LEAD and all(w in _CONSENT_WORDS for w in words[1:]):
+    # After "haan", "do" is Hindi for "two" (or "give"), not the English verb: not a plain yes.
+    consent = _CONSENT_WORDS - {"do"} if words[:1] in (["haan"], ["han"]) else _CONSENT_WORDS
+    if words and words[0] in _YES_LEAD and all(w in consent for w in words[1:]):
         return "yes"
     if t in _NO:
         return "no"
@@ -238,6 +265,8 @@ Rules:
   numbered 1-3 (restaurant, dishes, total). When the user picks one, set each of its
   dishes with add_to_cart mode="set" and its quantity, then preview_order.
 - If nothing safe matches, say so plainly and offer the closest safe alternative.
+- The user may write Hinglish (Hindi in English letters): "teekha" is spicy, "bina X" is
+  without X, "do" can mean two. Search with English dish words, and always reply in English.
 - Keep replies short and friendly.{cart_note}
 """
 
@@ -455,7 +484,7 @@ def node_extract_constraints(state: GenieState) -> dict[str, Any]:
 
 # A new request starts after these (or at the start of a thread); only then does triage look
 # for vagueness, so Genie never asks two questions in a row or questions a reply.
-_FRESH = frozenset({"placed", "declined", "refused"})
+_FRESH = frozenset({"placed", "declined", "refused", "unreadable"})
 # The previous turn showed a preview and waited for a yes.
 _AWAITING = frozenset({"awaiting_confirmation", "awaiting_high_value_confirmation"})
 
@@ -643,6 +672,13 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
     prev = state.get("prev_outcome")
     offered = state.get("offered_repeats")
     replace = state.get("offered_replace")
+    if has_hindi_script(text):
+        # As if this message was never sent: the next one is read in the same situation.
+        fresh = prev is None or prev in _FRESH
+        return Command(
+            goto=END,
+            update={"messages": [_say(SCRIPT_TEXT)], "outcome": "unreadable" if fresh else prev},
+        )
     if replace and prev == "asked_question":
         if classify_reply(text) == "yes":
             return Command(goto="replace_cart")
@@ -1064,8 +1100,10 @@ def _next_order(state: GenieState) -> dict[str, Any]:
     return SessionConstraints.from_dict(state.get("constraints")).for_next_order().to_dict()
 
 
-def _after_reply(state: GenieState, reply: str, next_on_yes: str) -> Command[Any]:
+def _after_reply(state: GenieState, reply: str, next_on_yes: str, again: str) -> Command[Any]:
     user: Message = {"role": "user", "content": reply}
+    if has_hindi_script(reply):  # neither a yes nor an edit: say so and show the preview again
+        return Command(goto=again, update={"messages": [user, _say(SCRIPT_TEXT + "\n\n")]})
     if is_cart_only(reply):  # the "Add to cart" button, or "just add it to my cart"
         return Command(goto="keep_cart", update={"messages": [user]})
     decision = classify_reply(reply)
@@ -1129,7 +1167,9 @@ def node_confirm_gate(state: GenieState) -> Command[Any]:
     reply = str(interrupt({"kind": "confirm"}))
     p = state.get("pending_preview") or {}
     needs_second = bool(p.get("requires_high_value_ack")) and not state.get("high_value_confirmed")
-    return _after_reply(state, reply, "present_high_value" if needs_second else "place")
+    return _after_reply(
+        state, reply, "present_high_value" if needs_second else "place", "present_preview"
+    )
 
 
 def node_present_high_value(state: GenieState) -> dict[str, Any]:
@@ -1144,7 +1184,7 @@ def node_present_high_value(state: GenieState) -> dict[str, Any]:
 
 def node_high_value_gate(state: GenieState) -> Command[Any]:
     reply = str(interrupt({"kind": "high_value"}))
-    cmd = _after_reply(state, reply, "place")
+    cmd = _after_reply(state, reply, "place", "present_high_value")
     if cmd.goto == "place":
         assert isinstance(cmd.update, dict)
         return Command(goto="place", update={**cmd.update, "high_value_confirmed": True})
@@ -1260,13 +1300,26 @@ def build_graph(checkpointer: Any, store: Any = None) -> Any:
     g.add_node(
         "confirm_gate",
         node_confirm_gate,
-        destinations=("present_high_value", "place", "keep_cart", "decline", "extract_constraints"),
+        destinations=(
+            "present_preview",
+            "present_high_value",
+            "place",
+            "keep_cart",
+            "decline",
+            "extract_constraints",
+        ),
     )
     g.add_node("present_high_value", node_present_high_value)
     g.add_node(
         "high_value_gate",
         node_high_value_gate,
-        destinations=("place", "keep_cart", "decline", "extract_constraints"),
+        destinations=(
+            "present_high_value",
+            "place",
+            "keep_cart",
+            "decline",
+            "extract_constraints",
+        ),
     )
     g.add_node("keep_cart", node_keep_cart)
     g.add_node("decline", node_decline)
