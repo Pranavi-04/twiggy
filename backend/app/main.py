@@ -14,7 +14,7 @@ from app.config import get_settings
 from app.db import SessionLocal, get_session
 from app.errors import http_error, install_error_handlers
 from app.genie.llm import LiteLLMClient
-from app.genie.service import Genie, open_checkpointer
+from app.genie.service import Genie, open_checkpointer, open_store
 from app.logs import RequestIdMiddleware, configure_logging
 from app.mcp_server import mcp, mcp_app
 from app.services.live import hub as live_hub
@@ -30,7 +30,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await stack.enter_async_context(mcp.session_manager.run())  # or every /mcp call fails
         if settings.genie_enabled:
             checkpointer = await stack.enter_async_context(open_checkpointer(settings))
-            app.state.genie = Genie(LiteLLMClient(), checkpointer, settings)
+            store = await stack.enter_async_context(open_store(settings))
+            app.state.genie = Genie(LiteLLMClient(), checkpointer, settings, store)
         tasks = []
         if settings.simulator_enabled:
             tasks.append(asyncio.create_task(run_simulator(SessionLocal, stop)))

@@ -144,7 +144,16 @@ function Bubble({
         {isLast && !!m.repeatOptions?.length && (
           <RepeatCards options={m.repeatOptions} disabled={busy} onPick={(n) => onSend(String(n))} />
         )}
-        {live && <ConfirmCard c={m.confirmation!} onConfirm={onConfirm} onChange={onChange} disabled={busy} compact />}
+        {live && (
+          <ConfirmCard
+            c={m.confirmation!}
+            onConfirm={onConfirm}
+            onAddToCart={() => onSend("add to cart")}
+            onChange={onChange}
+            disabled={busy}
+            compact
+          />
+        )}
         {m.order && (
           <>
             <p className="rounded-lg bg-green-50 px-3 py-2 text-green-800 ring-1 ring-green-200">
@@ -201,7 +210,8 @@ export function Chat({
           <div className="mx-auto max-w-md space-y-4 pt-10 text-center">
             <p className="text-lg font-medium text-stone-800">What would you like to eat?</p>
             <p className="text-sm text-stone-500">
-              Genie searches, fills your cart and shows you a preview. Nothing is ordered until you confirm.
+              Genie suggests dishes with a preview. Confirm to order, or add them to your cart for later. Nothing is
+              ordered until you confirm.
             </p>
             <div className="flex flex-col gap-2">
               {EXAMPLES.map((ex) => (

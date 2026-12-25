@@ -172,6 +172,27 @@ class Cart(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+    # The ask-before-switching handshake. When add_to_cart first refuses a dish from another
+    # restaurant (CART_RESTAURANT_MISMATCH), it records that restaurant and this cart version;
+    # replace_cart=true is accepted only for the same restaurant on the same, unchanged cart.
+    replace_challenge_restaurant_id: Mapped[str | None] = mapped_column(
+        ForeignKey("restaurants.id")
+    )
+    replace_challenge_version: Mapped[int | None] = mapped_column(Integer)
+    replace_challenged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SavedCart(Base):
+    """The user's last replaced cart, kept so one tap can restore it. One per user."""
+
+    __tablename__ = "saved_carts"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id"))
+    items: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)  # [{dish_id, quantity}]
+    saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class CartItem(Base):

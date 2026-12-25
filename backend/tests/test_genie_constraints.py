@@ -9,7 +9,7 @@ from app.config import get_settings
 from app.genie.constraints import SessionConstraints, extract_constraints
 from app.genie.graph import classify_reply, guard_repeat_add, stop_text
 from app.genie.mcp_tools import inject, simplify_schema
-from app.genie.vague import edits_cart, is_vague_edit, wants_to_add
+from app.genie.vague import asks_to_cart, edits_cart, is_cart_only, is_vague_edit, wants_to_add
 
 INTENTS = json.loads((get_settings().dataset_dir / "intents.json").read_text(encoding="utf-8"))
 
@@ -378,3 +378,37 @@ def test_starts_new_order(text: str, new: bool) -> None:
     from app.genie.vague import starts_new_order
 
     assert starts_new_order(text) is new
+
+
+@pytest.mark.parametrize(
+    ("text", "only"),
+    [
+        ("add to cart", True),
+        ("Add to cart", True),
+        ("just put it in my cart for now", True),
+        ("ok add them to the cart", True),
+        ("save it to my cart for later", True),
+        ("add it to my cart and order it", False),
+        ("add a coke to my cart", False),
+        ("add a gulab jamun", False),
+        ("yes", False),
+        ("what's in my cart", False),
+        ("remove the naan from my cart", False),
+    ],
+)
+def test_is_cart_only(text: str, only: bool) -> None:
+    assert is_cart_only(text) is only
+
+
+@pytest.mark.parametrize(
+    ("text", "asks"),
+    [
+        ("add a dosa to my cart", True),
+        ("put two lassis in the cart", True),
+        ("add a dosa", False),
+        ("what's in my cart", False),
+        ("clear my cart", False),
+    ],
+)
+def test_asks_to_cart(text: str, asks: bool) -> None:
+    assert asks_to_cart(text) is asks

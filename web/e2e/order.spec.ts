@@ -34,7 +34,8 @@ test("a full order in the browser, including 'make it two'", async ({ page }) =>
   await say(page, "make it two");
   await expect(card(page)).toBeVisible();
   await expect(card(page).getByTestId("line-qty").first()).toHaveText("2×");
-  await expect(page.getByTestId("cart-panel").getByTestId("line-qty").first()).toHaveText("2×");
+  // A suggestion is not in the user's cart until they press Confirm or Add to cart.
+  await expect(page.getByTestId("cart-panel")).toContainText("Empty");
   expect(await page.getByTestId("confirm-total").first().textContent()).not.toBe(single);
 
   // The trace shows what Genie did, including constraints it added for the model.
@@ -49,6 +50,17 @@ test("a full order in the browser, including 'make it two'", async ({ page }) =>
   await expect(page.getByTestId("cart-panel")).toContainText("Empty");
   // The simulator moves it along (60x): Placed -> Accepted -> Preparing ...
   await expect(order.getByTestId("order-status")).not.toHaveText("Placed", { timeout: 60_000 });
+});
+
+test("Add to cart keeps the suggestion without ordering it", async ({ page }) => {
+  await signUp(page);
+  await say(page, "I'd like a masala dosa please");
+  await expect(card(page)).toBeVisible();
+  await card(page).getByTestId("add-to-cart-button").click();
+  await expect(card(page)).toHaveCount(0);
+  await expect(page.getByTestId("assistant-message").last()).toContainText("Added to your cart");
+  await expect(page.getByTestId("cart-panel").getByTestId("line-qty").first()).toHaveText("1×");
+  await expect(page.getByTestId("order-card")).toHaveCount(0);
 });
 
 test("a budget said in chat holds when asked for more", async ({ page }) => {

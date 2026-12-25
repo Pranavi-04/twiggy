@@ -82,6 +82,43 @@ export interface Cart {
   version: number;
 }
 
+/** GET /api/cart/recent: the newest of the last replaced cart and the last order. */
+export interface RecentLine {
+  dish_id: string;
+  name: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+  line_total_display: string;
+  restorable: boolean;
+  reason: string | null;
+}
+
+export interface RecentCart {
+  key: string;
+  source: "replaced_cart" | "order";
+  at: string;
+  order_id: string | null;
+  order_status: string | null;
+  restaurant_id: string;
+  restaurant_name: string;
+  items: RecentLine[];
+  restorable_count: number;
+  total: number;
+  total_display: string;
+}
+
+export interface RecentOut {
+  recent: RecentCart | null;
+}
+
+export interface RestoreOut {
+  cart: Cart;
+  restored: number;
+  skipped: { dish_id: string; name: string; reason: string }[];
+  saved_previous: boolean;
+}
+
 export interface OrderEvent {
   status: string;
   at: string;
@@ -107,6 +144,8 @@ export interface Order {
 /** Genie's confirmation_required payload: built from the real preview, not by the model. */
 export interface Confirmation {
   stage: "confirm" | "high_value";
+  /** Everything shown is already in the user's cart (no "Add to cart" button). */
+  in_cart: boolean;
   restaurant_name: string | null;
   items: CartLine[];
   total: number;

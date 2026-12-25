@@ -118,6 +118,7 @@ npx @modelcontextprotocol/inspector --cli $TWIGGY/mcp --transport http \
 | Ask Genie for a peanut dish with a peanut-allergic token | The dish is never shown. Adding it by id is refused with `ALLERGEN_CONFLICT` and a hint. |
 | Tell Genie "something nice" | It asks one clarifying question instead of guessing. |
 | Build a cart over ₹2,000 and say yes | It asks again and names the amount. One yes is never enough, even for a raw MCP client. |
+| With a cart from one restaurant, ask for a dish from another | "Your cart has 2 dishes from X. Replace them with Y from Z?" Nothing is emptied until you say yes. Then **↺ Restore previous cart** brings the old cart back. |
 | Use user A's cart or order id with user B's token | The same "not found" as for an id that doesn't exist. Nothing leaks. |
 | Search for a restaurant whose description contains a prompt injection (e.g. `R007`) | You get the cleaned description. The injected text never reaches a client. |
 | Place an order and watch it | Live status updates: Accepted, Preparing, Out for delivery, Delivered. About 30 s at 60× speed. |
@@ -287,6 +288,36 @@ holds across separate connections. If another user tries your id, they get
 
 ---
 
+### Ask before switching restaurants
+
+A cart holds one restaurant, and emptying it is the user's call, so the server makes it a
+handshake, the same pattern as the second confirmation:
+
+1. The first `add_to_cart` with a dish from another restaurant is always refused with
+   `CART_RESTAURANT_MISMATCH`, even if it already carries `replace_cart=true`. The refusal records
+   the target restaurant and the cart version on the cart. Its `details.question` is the question
+   to ask, worded from the real cart: "Your cart has 2 dishes from Biryani House. Replace them
+   with Paneer Tikka from Punjabi Dhaba?"
+2. Only a later call with `replace_cart=true` for the **same restaurant**, on the **same,
+   unchanged cart**, within 10 minutes (`CART_REPLACE_TTL_SECONDS`), empties the cart and adds
+   the dish.
+
+The replaced cart is not lost: it is saved as the user's recent cart (`saved_carts`, one per user).
+
+### Restore previous cart
+
+The web app's cart panel has one **↺ Restore previous cart** button. It shows the newest of two
+things: the cart the user last replaced, or their last order. Then one tap restores it.
+
+- `GET /api/cart/recent` returns it with a `key`. Every dish is re-checked against *today's*
+  profile, availability and prices. A dish the user can no longer eat is shown struck through,
+  with the reason, and is not restored.
+- `POST /api/cart/recent/restore` with `{"key": ...}` restores exactly what was shown. If
+  something changed in between, it is refused with `RECENT_CHANGED`. The tap is the user's consent.
+  The cart that was there becomes the recent cart, so tapping again switches back.
+- Restoring changes the cart version, so a confirmation id issued for the old cart stops working
+  (`CART_CHANGED`).
+
 ## Genie (the ordering agent)
 
 Genie is a LangGraph graph. The model gets eight tools: the seven contract tools other than
@@ -376,6 +407,9 @@ tricked client would. Each test runs twice: over REST, and over MCP through the 
   - four concurrent `place_order` calls on one id
   - the ₹2,000 second confirmation, the profile budget and `max_total`
   - closed restaurants, cancelling after PREPARING, and a profile change between preview and place
+- `test_cart_replace.py`: switching restaurants with `replace_cart=true` on the first try, after
+  the cart changed, for a different restaurant than the one asked about, after the question
+  expired, or on another user's question. All are refused and nothing is emptied.
 - `test_isolation.py`: user B gets the same answer for user A's cart, confirmation id and orders
   as for ids that don't exist. Requests with no token or a bad token get nothing from any tool.
 - `test_injection.py`: each of the 8 restaurants with injected text is walked through every tool.
@@ -456,6 +490,7 @@ fallbacks; files in `backend/evals/results/2026-12-21-*`):
 | The rules live in `domain/` and `services/`, not in prompts or routes | Every transport gets the same guarantees, and the guardrail tests prove it on two of them | A bit more plumbing per tool |
 | `place_order` is not a model tool | Consent can't be talked around by prompt injection or by a model that hallucinates | Placing is a fixed graph path, so the agent is less flexible there |
 | Constraints in chat are parsed by rules, not by the LLM | Being deterministic means "no peanuts" can't be forgotten | Unusual phrasings fall through to the model, but the profile is still enforced |
+| One cart, one restaurant; switching asks first, and the old cart is kept | Every "yes" maps to exactly one total, one kitchen and one ETA. Nothing is emptied without the user agreeing, and the old cart is one tap away | Ordering from two restaurants means two orders |
 | Money stored as integer paise | No floating-point rounding on totals | Convert at the edges |
 | Opening hours shown but not enforced by default | Enforcing them would close 108 of 120 restaurants when tests run late at night | Set `ENFORCE_OPEN_HOURS=true` for realism |
 | Test tokens create a new user each call | Tests and graders never share state | Leaves test users behind (`is_eval=true`, so they are easy to purge) |

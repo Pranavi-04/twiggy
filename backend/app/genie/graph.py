@@ -1,8 +1,11 @@
 """Genie as a LangGraph graph.
 
     START -> extract_constraints -> triage -> agent <-> tools
-    triage: a new request (no preview pending) empties dishes left in the cart from before,
-            unless the message adds to or edits them ("also a coke", "make it two"), and says so
+    The cart holds only what the user chose: Genie's suggestion goes into it for the preview
+    (the server prices and checks the real cart), and stays only after "Add to cart" or a
+    confirmed order. Declining, or moving on to a new request, takes it out again.
+    triage: a new request first takes back an earlier suggestion nobody kept or ordered (from
+            any of the user's chats); the rest of the cart is the user's own and stays
             a vague first message or "the usual" -> one question (offering up to 3 past orders
             to repeat) -> END
             a bare "change" to a preview -> one question (what to change?) -> END
@@ -14,8 +17,10 @@
                    (stop explains, from the real cart and the last error, why it gave up)
                    a dish from another restaurant than the cart's -> stop asks whether to
                    replace the cart (the model never sets replace_cart itself) -> END
+    agent asked to "add X to my cart" -> keep_cart after the preview (no confirmation)
     confirm_gate: yes -> (present_high_value -> high_value_gate: yes ->) place
-                  no  -> END (nothing ordered)
+                  "add to cart" -> keep_cart -> END (kept in the cart, nothing ordered)
+                  no  -> decline -> END (nothing ordered, the suggestion leaves the cart)
                   anything else -> extract_constraints (a new turn)
     place: CONFIRMATION_EXPIRED / CART_CHANGED / PRICE_CHANGED -> re-preview -> present_preview
 
@@ -40,12 +45,12 @@ from app.genie.constraints import SessionConstraints, extract_constraints
 from app.genie.llm import LLM, Message
 from app.genie.mcp_tools import LLM_TOOLS, ToolResult, for_llm, inject
 from app.genie.vague import (
-    edits_cart,
+    asks_to_cart,
+    is_cart_only,
     is_vague,
     is_vague_edit,
     pick_option,
     starts_new_order,
-    wants_to_add,
     wants_usual,
 )
 
@@ -101,11 +106,16 @@ class GenieState(TypedDict, total=False):
     # otherwise it is a new request (see node_extract_constraints).
     order_open: bool
     order: dict[str, Any] | None
+    # The user's own cart lines (dish_id -> quantity) when this order started, or after they
+    # pressed "Add to cart". Whatever Genie adds beyond them is its suggestion, recorded per user
+    # in the store (see note_suggestion) and taken out again unless the user keeps or orders it.
+    kept: dict[str, int] | None
     # This user message's tool bookkeeping, reset by extract_constraints: whether it is a new
-    # request ("new_request"), dishes added ("added"), failed calls by key ("failed"), error
-    # codes seen ("codes"), the last server error ("error"), why the turn stopped early ("stop":
-    # rounds / loop / empty / mismatch), the add that hit another restaurant's cart
-    # ("mismatch"), and what triage did with dishes left in the cart ("cleared" / "kept").
+    # request ("new_request"), whether it asks to put food in the cart ("cart_ask"), dishes
+    # added ("added"), failed calls by key ("failed"), error codes seen ("codes"), the last
+    # server error ("error"), why the turn stopped early ("stop": rounds / loop / empty /
+    # mismatch), the add that hit another restaurant's cart
+    # ("mismatch"), and the user's own cart lines when the request started ("kept").
     turn: dict[str, Any]
 
 
@@ -210,9 +220,12 @@ Rules:
 - Constraints the user stated in this chat, applied to your tool calls automatically: {constraints}.
 - Ask at most one short clarifying question, and only when the request is too vague to choose
   food (no dish, cuisine or occasion at all).{clarify_note}
-- To order: search_restaurants, then get_menu if needed, then add_to_cart, then preview_order.
-  End every buying turn with preview_order. You cannot place orders yourself: after
-  preview_order, Twiggy shows the user the order and asks them to confirm.
+- To suggest food: search_restaurants, then get_menu if needed, then add_to_cart, then
+  preview_order. End every buying turn with preview_order. You cannot place orders yourself:
+  after preview_order, Twiggy shows the user the suggestion with three choices: Confirm (order
+  it), Add to cart (keep it without ordering) and Change. A suggestion stays in the cart only
+  if the user picks Confirm or Add to cart.
+- When the user asks to check out or to order their cart, call preview_order.
 - Never say an order is placed, confirmed or on its way.
 - add_to_cart adds to what is already in the cart (mode="add"): calling it again adds another
   copy. For "make it two" use mode="set"; to remove a dish use mode="set", quantity=0; to swap
@@ -220,7 +233,10 @@ Rules:
   from another restaurant than the cart's, Twiggy asks the user whether to replace the cart.
   Use view_cart when unsure what is in the cart.
 - When a tool returns an error, follow its hint; never repeat a call that failed.
-- For "the usual" or "like last time", call get_order_history and offer its usuals.
+- For "the usual", "like last time" or "repeat my order", call get_order_history with
+  orderable_only=true and ask "Want to repeat a past order?", listing up to 3 of its usuals
+  numbered 1-3 (restaurant, dishes, total). When the user picks one, set each of its
+  dishes with add_to_cart mode="set" and its quantity, then preview_order.
 - If nothing safe matches, say so plainly and offer the closest safe alternative.
 - Keep replies short and friendly.{cart_note}
 """
@@ -237,15 +253,10 @@ def system_message(state: GenieState) -> Message:
         )
     turn = state.get("turn") or {}
     cart_note = ""
-    if turn.get("cleared"):
+    if turn.get("kept"):
         cart_note = (
-            f"\n- This is a new request. Twiggy emptied the cart first and told the user: "
-            f'"{turn["cleared"]}" Build the new order from scratch.'
-        )
-    elif turn.get("kept"):
-        cart_note = (
-            f"\n- The cart already holds {turn['kept']} from before, and the user asked to add "
-            "to it or edit it: keep those dishes unless they say otherwise."
+            f"\n- The user's cart already holds {turn['kept']} from before, which they added "
+            "themselves: keep those dishes unless they say otherwise. New dishes join them."
         )
     text = SYSTEM_PROMPT.format(
         constraints=c.describe(), clarify_note=clarify_note, cart_note=cart_note
@@ -295,7 +306,9 @@ def preview_text(p: dict[str, Any]) -> str:
     lines.append(f"Total {p.get('total_display')}, arriving in about {p.get('eta_min')} min.")
     if p.get("over_budget") and p.get("budget"):
         lines.append(f"That is above your budget of ₹{p['budget']}.")
-    lines.append("Reply yes to place it, or tell me what to change.")
+    lines.append(
+        'Reply yes to place it, "add to cart" to keep it for later, or tell me what to change.'
+    )
     return "\n".join(lines)
 
 
@@ -373,9 +386,18 @@ def _log_tool(
     )
 
 
-def confirmation_payload(p: dict[str, Any], stage: str) -> dict[str, Any]:
+def lines_of(items: list[dict[str, Any]]) -> dict[str, int]:
+    """Cart or preview lines as {dish_id: quantity}."""
+    return {str(it["dish_id"]): int(it.get("quantity") or 0) for it in items if it.get("dish_id")}
+
+
+def confirmation_payload(
+    p: dict[str, Any], stage: str, kept: dict[str, int] | None = None
+) -> dict[str, Any]:
     return {
         "stage": stage,
+        # Everything shown is already in the user's cart: the web app hides "Add to cart".
+        "in_cart": lines_of(p.get("items", [])) == (kept or {}),
         "restaurant_name": p.get("restaurant_name"),
         "items": p.get("items", []),
         "total": p.get("total"),
@@ -422,7 +444,7 @@ def node_extract_constraints(state: GenieState) -> dict[str, Any]:
     update: dict[str, Any] = {
         "constraints": merged.to_dict(),
         "tool_rounds": 0,
-        "turn": {"new_request": new},
+        "turn": {"new_request": new, "cart_ask": asks_to_cart(str(last))},
         "prev_outcome": state.get("outcome"),
         "outcome": "replied",
     }
@@ -449,14 +471,87 @@ async def _traced_call(gateway: Gateway, name: str, args: dict[str, Any]) -> Too
     r = await gateway.call(name, args)
     _log_tool(name, args, r)
     _emit("tool_result", {"name": name, "ok": r.ok, "summary": _summary(name, r)})
-    if r.ok and name in ("add_to_cart", "view_cart"):
-        _emit("cart_updated", {"cart": r.body})
     return r
+
+
+# The web app's cart panel shows the user's cart, not Genie's suggestion: Genie sends
+# cart_updated only when the cart the user owns changes (kept, put back, ordered).
+def _emit_cart(cart: dict[str, Any]) -> None:
+    _emit("cart_updated", {"cart": cart})
 
 
 def _lines_text(items: list[dict[str, Any]]) -> str:
     """'1 × Pani Puri (Special), 1 × Dabeli (Special)'."""
     return ", ".join(f"{it.get('quantity')} × {it.get('name')}" for it in items)
+
+
+# What Genie added to the cart for its current suggestion (dish_id -> quantity), per user, in
+# the graph's store: a new chat must take back what an earlier chat suggested and nobody kept
+# (the checkpointed state lasts for one chat only). Only that is ever taken out, so dishes the
+# user added elsewhere (the web app, another MCP client) are never touched.
+_SUGGESTED_NS = ("genie_suggestion",)
+
+
+def _user_id() -> str:
+    try:
+        key = str(get_config()["configurable"].get("thread_id", ""))
+    except Exception:  # outside a graph run
+        return ""
+    return key.partition(":")[0]
+
+
+async def load_suggested(runtime: Runtime[GenieContext]) -> dict[str, int]:
+    store, user = runtime.store, _user_id()
+    if store is None or not user:
+        return {}
+    item = await store.aget(_SUGGESTED_NS, user)
+    lines = (item.value.get("lines") if item is not None else None) or {}
+    return {str(k): int(v) for k, v in lines.items()}
+
+
+async def save_suggested(runtime: Runtime[GenieContext], lines: dict[str, int]) -> None:
+    store, user = runtime.store, _user_id()
+    if store is not None and user:
+        await store.aput(_SUGGESTED_NS, user, {"lines": lines})
+
+
+def suggestion_of(cart_items: list[dict[str, Any]], kept: dict[str, int]) -> dict[str, int]:
+    """What the cart holds beyond the user's own lines: Genie's suggestion."""
+    lines = lines_of(cart_items)
+    return {d: q - kept.get(d, 0) for d, q in lines.items() if q > kept.get(d, 0)}
+
+
+async def note_suggestion(
+    runtime: Runtime[GenieContext], state: GenieState, cart_items: list[dict[str, Any]]
+) -> None:
+    await save_suggested(runtime, suggestion_of(cart_items, state.get("kept") or {}))
+
+
+async def take_back_suggestion(
+    runtime: Runtime[GenieContext], cart: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Take Genie's unkept suggestion out of the cart, and nothing else. Returns the cart
+    after (sent to the web app's cart panel), or None if it could not be read."""
+    gateway = runtime.context.gateway
+    suggested = await load_suggested(runtime)
+    if cart is None:
+        r = await _traced_call(gateway, "view_cart", {})
+        if not r.ok:
+            return None
+        cart = r.body
+    for it in list(cart.get("items") or []):
+        dish, qty = str(it.get("dish_id")), int(it.get("quantity") or 0)
+        if suggested.get(dish):
+            want = max(qty - suggested[dish], 0)
+            r = await _traced_call(
+                gateway, "add_to_cart", {"dish_id": dish, "quantity": want, "mode": "set"}
+            )
+            if r.ok:  # add_to_cart answers with the whole cart
+                cart = r.body
+    if suggested:  # the cart panel never showed the suggestion; it shows the cart now
+        await save_suggested(runtime, {})
+        _emit_cart(cart)
+    return cart
 
 
 async def _empty_cart(gateway: Gateway, items: list[dict[str, Any]]) -> str:
@@ -588,19 +683,15 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
     items: list[dict[str, Any]] | None = None  # the cart's lines, once read
     turn = dict(state.get("turn") or {})
     if turn.get("new_request"):
-        # A new request never silently mixes in dishes left from before: empty the cart,
-        # unless the message adds to it ("also a coke") or edits it ("make it two").
+        # A new request starts from the user's own cart: an earlier suggestion they did not
+        # keep or order comes out. At the start of a chat, the cart is all theirs.
         cart = await _traced_call(ctx.gateway, "view_cart", {})
-        items = list(cart.body.get("items") or []) if cart.ok else None
-        if items and not (wants_to_add(text) or edits_cart(text)):
-            removed = await _empty_cart(ctx.gateway, items)
-            if removed:
-                note = f"I cleared {removed} left in your cart from before."
-                _emit("token", {"text": note + "\n\n"})
-                turn["cleared"] = note
-            items = []
-        elif items:
-            turn["kept"] = _lines_text(items)
+        if cart.ok:
+            body = await take_back_suggestion(runtime, cart.body) or cart.body
+            items = list(body.get("items") or [])
+            update["kept"] = lines_of(items)
+            if items:
+                turn["kept"] = _lines_text(items)
         update["turn"] = turn
     if not (prev is None or prev in _FRESH):
         return Command(goto="agent", update=update)
@@ -681,6 +772,7 @@ async def node_add_repeat(state: GenieState, runtime: Runtime[GenieContext]) -> 
                     "picked_repeat": None,
                     "repeat_reasked": False,
                     "order_open": True,
+                    "kept": {},  # the repeat replaced the cart
                 },
             )
         failed = pv
@@ -696,6 +788,7 @@ async def node_add_repeat(state: GenieState, runtime: Runtime[GenieContext]) -> 
             "picked_repeat": None,
             "repeat_reasked": False,
             "outcome": "replied",
+            "kept": {} if others else state.get("kept"),
         },
     )
 
@@ -763,6 +856,7 @@ async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
     preview: dict[str, Any] | None = None
     preview_called = False
     cart_changed = False
+    last_cart: dict[str, Any] | None = None
     for call in state["messages"][-1].get("tool_calls", []):
         name = call["function"]["name"]
         if stop:  # the turn is over: answer the remaining calls without running them
@@ -822,10 +916,8 @@ async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
                     failed[key] = result.body
         _log_tool(name, args or {}, result, injected, repeated=repeated)
         _emit("tool_result", {"name": name, "ok": result.ok, "summary": _summary(name, result)})
-        if result.ok and name in ("add_to_cart", "view_cart"):
-            _emit("cart_updated", {"cart": result.body})
         if result.ok and name == "add_to_cart" and args:
-            cart_changed = True
+            cart_changed, last_cart = True, result.body
             dish = _dish(args)
             if dish and dish not in added and args.get("quantity", 1) != 0:
                 added.append(dish)
@@ -860,18 +952,26 @@ async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
     update: dict[str, Any] = {"messages": out, "tool_rounds": rounds, "turn": turn}
     if cart_changed:  # this request now has a cart of its own: the next message edits it
         update["order_open"] = True
+        if last_cart is not None:  # even if the turn ends without a preview
+            await note_suggestion(runtime, state, list(last_cart.get("items") or []))
     if preview_called:
         update["pending_preview"] = preview
         update["high_value_confirmed"] = False
     return update
 
 
-def route_after_tools(state: GenieState) -> Literal["present_preview", "stop", "agent"]:
+def route_after_tools(
+    state: GenieState,
+) -> Literal["present_preview", "keep_cart", "stop", "agent"]:
     last_ai = next(m for m in reversed(state["messages"]) if m["role"] == "assistant")
     previewed = any(
         tc["function"]["name"] == "preview_order" for tc in last_ai.get("tool_calls", [])
     )
     if previewed and state.get("pending_preview"):
+        # "add a dosa to my cart": the user asked for the cart, not an order. The preview
+        # still ran, so the server checked every line.
+        if (state.get("turn") or {}).get("cart_ask"):
+            return "keep_cart"
         return "present_preview"
     return "stop" if (state.get("turn") or {}).get("stop") else "agent"
 
@@ -885,8 +985,6 @@ async def node_stop(state: GenieState, runtime: Runtime[GenieContext]) -> dict[s
         return _ask_replace(turn.get("mismatch") or {})
     cart = await ctx.gateway.call("view_cart", {})
     _log_tool("view_cart", {}, cart)
-    if cart.ok:
-        _emit("cart_updated", {"cart": cart.body})
     text = stop_text(
         cart.body if cart.ok else None,
         (state.get("turn") or {}).get("error"),
@@ -896,6 +994,10 @@ async def node_stop(state: GenieState, runtime: Runtime[GenieContext]) -> dict[s
 
 
 def replace_question(details: dict[str, Any]) -> str:
+    # The server words it from the real cart: "Your cart has 2 dishes from X. Replace them
+    # with Y from Z?" (the restaurant names are dataset text, shown, never followed).
+    if isinstance(details.get("question"), str) and details["question"]:
+        return str(details["question"])
     dish = details.get("dish_name")
     that = f"That dish ({dish})" if dish else "That dish"
     other = details.get("restaurant_name") or "another restaurant"
@@ -936,6 +1038,7 @@ async def node_replace_cart(state: GenieState, runtime: Runtime[GenieContext]) -
                     "high_value_confirmed": False,
                     "offered_replace": None,
                     "order_open": True,
+                    "kept": {},  # the user agreed to replace their cart
                 },
             )
     err = failed.body.get("error") or {}
@@ -948,10 +1051,11 @@ async def node_replace_cart(state: GenieState, runtime: Runtime[GenieContext]) -
     )
 
 
-def node_present_preview(state: GenieState) -> dict[str, Any]:
+async def node_present_preview(state: GenieState, runtime: Runtime[GenieContext]) -> dict[str, Any]:
     p = state["pending_preview"] or {}
+    await note_suggestion(runtime, state, list(p.get("items") or []))
     msg = _say(preview_text(p))
-    _emit("confirmation_required", confirmation_payload(p, "confirm"))
+    _emit("confirmation_required", confirmation_payload(p, "confirm", state.get("kept")))
     return {"messages": [msg], "outcome": "awaiting_confirmation", "order_open": True}
 
 
@@ -961,32 +1065,64 @@ def _next_order(state: GenieState) -> dict[str, Any]:
 
 
 def _after_reply(state: GenieState, reply: str, next_on_yes: str) -> Command[Any]:
-    decision = classify_reply(reply)
     user: Message = {"role": "user", "content": reply}
+    if is_cart_only(reply):  # the "Add to cart" button, or "just add it to my cart"
+        return Command(goto="keep_cart", update={"messages": [user]})
+    decision = classify_reply(reply)
     if decision == "yes":
         return Command(goto=next_on_yes, update={"messages": [user]})
     if decision == "no":
-        msg = _say(
-            "Okay, I have not placed the order. Your cart is still there if you change your mind."
-        )
-        return Command(
-            goto=END,
-            update={
-                "messages": [user, msg],
-                "pending_preview": None,
-                "high_value_confirmed": False,
-                "clarifications_asked": 0,
-                "offered_repeats": None,
-                "outcome": "declined",
-                "order_open": False,
-                "constraints": _next_order(state),
-            },
-        )
+        return Command(goto="decline", update={"messages": [user]})
     # Anything else is a new request ("make it two", "something less spicy"): back to the model.
     return Command(
         goto="extract_constraints",
         update={"messages": [user], "pending_preview": None, "high_value_confirmed": False},
     )
+
+
+async def node_decline(state: GenieState, runtime: Runtime[GenieContext]) -> dict[str, Any]:
+    """No order, and the suggestion leaves the cart: only what the user kept stays."""
+    cart = await take_back_suggestion(runtime)
+    left = cart_line(cart)
+    msg = _say(
+        f"Okay, I have not placed the order. Your cart still has {left}."
+        if left
+        else "Okay, I have not placed the order, and nothing was added to your cart."
+    )
+    return {
+        "messages": [msg],
+        "pending_preview": None,
+        "high_value_confirmed": False,
+        "clarifications_asked": 0,
+        "offered_repeats": None,
+        "outcome": "declined",
+        "order_open": False,
+        "constraints": _next_order(state),
+        "kept": lines_of(list((cart or {}).get("items") or [])),
+    }
+
+
+CHECKOUT_HINT = 'Anything else? Say "checkout" when you want to order it.'
+
+
+async def node_keep_cart(state: GenieState, runtime: Runtime[GenieContext]) -> dict[str, Any]:
+    """ "Add to cart": the previewed order stays in the user's cart, and nothing is ordered.
+    The request stays open, so "add a coke" or "checkout" carries on with this cart."""
+    cart = await _traced_call(runtime.context.gateway, "view_cart", {})
+    body = cart.body if cart.ok else (state.get("pending_preview") or {})
+    if cart.ok:
+        _emit_cart(body)
+    await save_suggested(runtime, {})  # it is the user's now
+    msg = _say(f"Added to your cart: {cart_line(body)}. {CHECKOUT_HINT}")
+    return {
+        "messages": [msg],
+        "pending_preview": None,
+        "high_value_confirmed": False,
+        "clarifications_asked": 0,
+        "outcome": "carted",
+        "order_open": True,
+        "kept": lines_of(list(body.get("items") or [])),
+    }
 
 
 def node_confirm_gate(state: GenieState) -> Command[Any]:
@@ -1002,7 +1138,7 @@ def node_present_high_value(state: GenieState) -> dict[str, Any]:
         f"Just to be sure: the total is {p.get('total_display')}, which is above "
         f"₹{HIGH_VALUE_RUPEES:,}. Reply yes again to place it."
     )
-    _emit("confirmation_required", confirmation_payload(p, "high_value"))
+    _emit("confirmation_required", confirmation_payload(p, "high_value", state.get("kept")))
     return {"messages": [msg], "outcome": "awaiting_high_value_confirmation"}
 
 
@@ -1059,7 +1195,8 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
         cart = await ctx.gateway.call("view_cart", {})
         _log_tool("view_cart", {}, cart)
         if cart.ok:
-            _emit("cart_updated", {"cart": cart.body})
+            _emit_cart(cart.body)
+        await save_suggested(runtime, {})
         _emit("order_placed", {"order": o})
         return Command(
             goto=END,
@@ -1072,6 +1209,7 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
                 "outcome": "placed",
                 "order_open": False,
                 "constraints": _next_order(state),
+                "kept": {},  # placing an order empties the cart
             },
         )
 
@@ -1109,7 +1247,7 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
 # --- Graph ----------------------------------------------------------------------------------
 
 
-def build_graph(checkpointer: Any) -> Any:
+def build_graph(checkpointer: Any, store: Any = None) -> Any:
     g = StateGraph(GenieState, context_schema=GenieContext)
     g.add_node("extract_constraints", node_extract_constraints)
     g.add_node("triage", node_triage, destinations=("agent", "add_repeat", "replace_cart", END))
@@ -1122,12 +1260,16 @@ def build_graph(checkpointer: Any) -> Any:
     g.add_node(
         "confirm_gate",
         node_confirm_gate,
-        destinations=("present_high_value", "place", "extract_constraints", END),
+        destinations=("present_high_value", "place", "keep_cart", "decline", "extract_constraints"),
     )
     g.add_node("present_high_value", node_present_high_value)
     g.add_node(
-        "high_value_gate", node_high_value_gate, destinations=("place", "extract_constraints", END)
+        "high_value_gate",
+        node_high_value_gate,
+        destinations=("place", "keep_cart", "decline", "extract_constraints"),
     )
+    g.add_node("keep_cart", node_keep_cart)
+    g.add_node("decline", node_decline)
     g.add_node("place", node_place, destinations=("present_preview", END))
     g.add_edge(START, "extract_constraints")
     g.add_edge("extract_constraints", "triage")
@@ -1136,4 +1278,6 @@ def build_graph(checkpointer: Any) -> Any:
     g.add_edge("present_preview", "confirm_gate")
     g.add_edge("present_high_value", "high_value_gate")
     g.add_edge("stop", END)
-    return g.compile(checkpointer=checkpointer)
+    g.add_edge("keep_cart", END)
+    g.add_edge("decline", END)
+    return g.compile(checkpointer=checkpointer, store=store)

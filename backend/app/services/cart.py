@@ -1,18 +1,30 @@
 """One cart per user, one restaurant per cart. Every change bumps cart.version, which ties a
 confirmation id to the exact cart the user saw."""
 
+from datetime import timedelta
+
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clock import clock
+from app.config import get_settings
 from app.domain.allergens import parse_allergens
 from app.domain.eta import delivery_fee_paise, distance_km, eta_minutes
 from app.domain.safety import Restrictions
 from app.errors import AppError
-from app.models import Cart, CartItem, Dish, Restaurant
+from app.models import Cart, CartItem, Dish, Order, Restaurant, SavedCart
 from app.schemas import format_rupees
-from app.schemas_commerce import CartAddIn, CartLine, CartOut
+from app.schemas_commerce import (
+    CartAddIn,
+    CartLine,
+    CartOut,
+    RecentCart,
+    RecentLine,
+    RecentOut,
+    RestoreOut,
+    SkippedLine,
+)
 from app.services.catalog import restaurant_is_open, safe_alternatives, violations_for
 from app.services.context import UserContext
 
@@ -108,6 +120,89 @@ async def clear(session: AsyncSession, ctx: UserContext) -> CartOut:
     return await cart_out(session, ctx, cart)
 
 
+REPLACE_CHALLENGE_CODE = "CART_RESTAURANT_MISMATCH"
+
+
+def _replace_challenged(cart: Cart, restaurant_id: str) -> bool:
+    """The user was asked about switching to this restaurant, and the cart has not changed."""
+    at = cart.replace_challenged_at
+    ttl = timedelta(seconds=get_settings().cart_replace_ttl_seconds)
+    return (
+        cart.replace_challenge_restaurant_id == restaurant_id
+        and cart.replace_challenge_version == cart.version
+        and at is not None
+        and clock.now() - at <= ttl
+    )
+
+
+async def _challenge_replace(
+    session: AsyncSession,
+    cart: Cart,
+    held_lines: list[tuple[CartItem, Dish]],
+    dish: Dish,
+    r: Restaurant,
+    early: bool,
+) -> AppError:
+    """Record that the user must now be asked, and say what to ask. The caller commits the
+    challenge even though the call fails, like the high-value handshake."""
+    cart.replace_challenge_restaurant_id = r.id
+    cart.replace_challenge_version = cart.version
+    cart.replace_challenged_at = clock.now()
+    held = await session.get(Restaurant, cart.restaurant_id)
+    held_name = held.name if held else cart.restaurant_id
+    count = sum(i.quantity for i, _ in held_lines)
+    question = (
+        f"Your cart has {count} {'dish' if count == 1 else 'dishes'} from {held_name}. "
+        f"Replace {'it' if count == 1 else 'them'} with {dish.name} from {r.name}?"
+    )
+    if early:
+        hint = (
+            "replace_cart=true was sent before the user was asked. Ask them exactly this: "
+            f'"{question}" Only if they say yes, call add_to_cart again with the same dish and '
+            "replace_cart=true."
+        )
+    else:
+        hint = (
+            f'A cart holds one restaurant. Ask the user: "{question}" Only if they say yes, '
+            "call add_to_cart again with the same dish and replace_cart=true."
+        )
+    return AppError(
+        REPLACE_CHALLENGE_CODE,
+        f"Your cart has dishes from {held_name}. A cart can hold one restaurant.",
+        status=409,
+        hint=hint,
+        details={
+            "dish_id": dish.id,
+            "dish_name": dish.name,
+            "restaurant_id": r.id,
+            "restaurant_name": r.name,
+            "cart_restaurant_id": cart.restaurant_id,
+            "cart_restaurant_name": held_name,
+            "cart_item_count": count,
+            "question": question,
+            "replace_cart_sent_too_early": early,
+        },
+    )
+
+
+async def _save_replaced(
+    session: AsyncSession,
+    ctx: UserContext,
+    restaurant_id: str,
+    lines: list[tuple[CartItem, Dish]],
+) -> None:
+    """Keep the cart being replaced as the user's recent cart (one per user, newest wins)."""
+    items = [{"dish_id": d.id, "quantity": i.quantity} for i, d in lines]
+    await session.execute(
+        insert(SavedCart)
+        .values(user_id=ctx.user_id, restaurant_id=restaurant_id, items=items, saved_at=clock.now())
+        .on_conflict_do_update(
+            index_elements=["user_id"],
+            set_={"restaurant_id": restaurant_id, "items": items, "saved_at": clock.now()},
+        )
+    )
+
+
 async def add_item(session: AsyncSession, ctx: UserContext, body: CartAddIn) -> CartOut:
     dish_id = body.dish_id.upper()
     cart = await lock_cart(session, ctx)
@@ -189,24 +284,14 @@ async def add_item(session: AsyncSession, ctx: UserContext, body: CartAddIn) -> 
             },
         )
 
-    if cart.restaurant_id and cart.restaurant_id != r.id and await cart_lines(session, cart):
-        if not body.replace_cart:
-            held = await session.get(Restaurant, cart.restaurant_id)
-            raise AppError(
-                "CART_RESTAURANT_MISMATCH",
-                f"Your cart has dishes from {held.name if held else cart.restaurant_id}. "
-                "A cart can hold one restaurant.",
-                status=409,
-                hint="Ask the user, then retry with replace_cart=true to empty the cart first.",
-                details={
-                    "dish_id": dish.id,
-                    "dish_name": dish.name,
-                    "restaurant_id": r.id,
-                    "restaurant_name": r.name,
-                    "cart_restaurant_id": cart.restaurant_id,
-                    "cart_restaurant_name": held.name if held else None,
-                },
-            )
+    held_lines = await cart_lines(session, cart) if cart.restaurant_id != r.id else []
+    if cart.restaurant_id and held_lines:
+        # Ask before switching: emptying the cart is the user's call, so the first try is
+        # always refused (and recorded), even with replace_cart=true. Only a later
+        # replace_cart=true for the same restaurant, on the same unchanged cart, empties it.
+        if not (body.replace_cart and _replace_challenged(cart, r.id)):
+            raise await _challenge_replace(session, cart, held_lines, dish, r, body.replace_cart)
+        await _save_replaced(session, ctx, cart.restaurant_id, held_lines)
         await session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
         existing = None
 
@@ -226,3 +311,148 @@ async def add_item(session: AsyncSession, ctx: UserContext, body: CartAddIn) -> 
     bump(cart)
     await session.flush()
     return await cart_out(session, ctx, cart)
+
+
+# --- Recent cart: the newest of the last replaced cart and the last order --------------------
+
+
+async def _recent(session: AsyncSession, ctx: UserContext) -> RecentCart | None:
+    saved = await session.get(SavedCart, ctx.user_id, populate_existing=True)
+    order = await session.scalar(
+        select(Order)
+        .where(Order.user_id == ctx.user_id)
+        .order_by(Order.placed_at.desc(), Order.id.desc())
+        .limit(1)
+    )
+    if saved is None and order is None:
+        return None
+    use_saved = saved is not None and (order is None or saved.saved_at >= order.placed_at)
+    if use_saved:
+        assert saved is not None
+        key, at, rid, raw = (
+            f"cart:{saved.saved_at.isoformat()}",
+            saved.saved_at,
+            saved.restaurant_id,
+            saved.items,
+        )
+    else:
+        assert order is not None
+        key, at, rid, raw = f"order:{order.id}", order.placed_at, order.restaurant_id, order.items
+
+    r = await session.get(Restaurant, rid)
+    assert r is not None
+    ids = [str(it["dish_id"]) for it in raw]
+    dishes = {d.id: d for d in await session.scalars(select(Dish).where(Dish.id.in_(ids)))}
+    is_open = restaurant_is_open(r)
+    lines: list[RecentLine] = []
+    for it in raw:
+        dish = dishes.get(str(it["dish_id"]))
+        qty = min(int(it["quantity"]), MAX_QTY)
+        if dish is None:
+            continue  # gone from the catalog: nothing to show or restore
+        reason: str | None = None
+        if not is_open:
+            reason = f"{r.name} is closed right now."
+        elif not dish.is_available:
+            reason = "Not available right now."
+        else:
+            violations = violations_for(dish, ctx.restrictions)
+            if violations:  # today's profile wins over history
+                reason = " ".join(v.message for v in violations)
+        total = dish.price_paise * qty
+        lines.append(
+            RecentLine(
+                dish_id=dish.id,
+                name=dish.name,
+                quantity=qty,
+                unit_price=dish.price_paise // 100,
+                line_total=total // 100,
+                line_total_display=format_rupees(total),
+                restorable=reason is None,
+                reason=reason,
+            )
+        )
+    ok_total = sum(dishes[ln.dish_id].price_paise * ln.quantity for ln in lines if ln.restorable)
+    return RecentCart(
+        key=key,
+        source="replaced_cart" if use_saved else "order",
+        at=at,
+        order_id=None if use_saved or order is None else order.id,
+        order_status=None if use_saved or order is None else order.status,
+        restaurant_id=r.id,
+        restaurant_name=r.name,
+        items=lines,
+        restorable_count=sum(ln.restorable for ln in lines),
+        total=ok_total // 100,
+        total_display=format_rupees(ok_total),
+    )
+
+
+async def recent(session: AsyncSession, ctx: UserContext) -> RecentOut:
+    return RecentOut(recent=await _recent(session, ctx))
+
+
+async def restore_recent(session: AsyncSession, ctx: UserContext, key: str) -> RestoreOut:
+    """Put the recent cart (exactly the one the user was shown, by key) into the cart. The
+    user's tap is the consent; the cart that was there becomes the recent cart, so the same
+    button can switch back. Lines the profile no longer allows, or that are unavailable, are
+    skipped and reported."""
+    cart = await lock_cart(session, ctx)
+    rec = await _recent(session, ctx)
+    if rec is None:
+        raise AppError(
+            "NOTHING_TO_RESTORE",
+            "There is no replaced cart or past order to restore.",
+            status=404,
+            hint="Ask Genie for something to eat.",
+        )
+    if rec.key != key:
+        raise AppError(
+            "RECENT_CHANGED",
+            "Your recent cart changed since it was shown.",
+            status=409,
+            hint="Load GET /api/cart/recent again and restore what it shows.",
+        )
+    ok = [ln for ln in rec.items if ln.restorable]
+    skipped = [
+        SkippedLine(dish_id=ln.dish_id, name=ln.name, reason=ln.reason or "")
+        for ln in rec.items
+        if not ln.restorable
+    ]
+    if not ok:
+        raise AppError(
+            "NOTHING_TO_RESTORE",
+            "None of those dishes can be ordered right now.",
+            status=409,
+            hint="Ask Genie for something similar.",
+            details={"skipped": [s.model_dump() for s in skipped]},
+        )
+
+    previous = await cart_lines(session, cart)
+    if rec.source == "replaced_cart":
+        await session.execute(delete(SavedCart).where(SavedCart.user_id == ctx.user_id))
+    if previous and cart.restaurant_id:
+        await _save_replaced(session, ctx, cart.restaurant_id, previous)
+    await session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
+    prices = {
+        d.id: d.price_paise
+        for d in await session.scalars(select(Dish).where(Dish.id.in_([ln.dish_id for ln in ok])))
+    }
+    for ln in ok:
+        session.add(
+            CartItem(
+                cart_id=cart.id,
+                dish_id=ln.dish_id,
+                quantity=ln.quantity,
+                unit_price_paise=prices[ln.dish_id],
+            )
+        )
+    cart.restaurant_id = rec.restaurant_id
+    bump(cart)
+    await session.flush()
+    return RestoreOut(
+        cart=await cart_out(session, ctx, cart),
+        restored=len(ok),
+        skipped=skipped,
+        saved_previous=bool(previous),
+    )

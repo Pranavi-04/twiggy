@@ -21,6 +21,7 @@ function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile
   }, [refreshCart]);
 
   const confirm = () => genie.send("yes");
+  const addToCart = () => genie.send("add to cart");
   const change = () => {
     setInput("");
     inputRef.current?.focus();
@@ -71,7 +72,12 @@ function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile
             orders={genie.orders}
             busy={genie.busy}
             onConfirm={confirm}
+            onAddToCart={addToCart}
             onChange={change}
+            onCartRestored={(c) => {
+              setCart(c);
+              genie.dismissConfirmation(); // its confirmation id was for the old cart
+            }}
           />
         </div>
       </main>

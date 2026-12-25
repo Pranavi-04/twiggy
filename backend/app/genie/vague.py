@@ -106,6 +106,30 @@ def edits_cart(text: str) -> bool:
     return bool(_CART_EDIT.search(text))
 
 
+# "Add to cart" in words: the user keeps Genie's suggestion in their cart without ordering it.
+_TO_CART = re.compile(r"\b(?:add|put|keep|save|move)\b.*\b(?:cart|basket)\b", re.I)
+_CART_FILLER = frozenset(
+    {
+        "add", "put", "keep", "save", "move", "it", "this", "that", "them", "these", "those",
+        "to", "in", "into", "the", "my", "cart", "basket", "just", "for", "now", "only",
+        "please", "pls", "ok", "okay", "yes", "yeah", "sure", "and", "later", "all", "of",
+        "both", "everything", "go", "ahead", "can", "you", "i'll", "will", "instead",
+    }
+)  # fmt: skip
+
+
+def asks_to_cart(text: str) -> bool:
+    """True when the message asks to put food in the cart ("add a dosa to my cart")."""
+    return bool(_TO_CART.search(text))
+
+
+def is_cart_only(text: str) -> bool:
+    """True for "add to cart", "just put it in my cart for now": keep the order shown in the
+    cart, and nothing else ("add a coke to my cart" names a dish, so it is an edit)."""
+    words = re.findall(r"[a-z']+", text.lower())
+    return asks_to_cart(text) and all(w in _CART_FILLER for w in words)
+
+
 # A message that opens like a fresh order ("want something tangy", "get me a dosa", "order
 # kadai paneer from X") starts a new request even while a preview is pending. Not when it
 # points back at the current order ("order it", "want two", "i want that") or edits it.

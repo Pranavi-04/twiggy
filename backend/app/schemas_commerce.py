@@ -103,7 +103,8 @@ class CartAddIn(BaseModel):
     replace_cart: bool = Field(
         False,
         description="Only when the dish is from ANOTHER restaurant: empty the cart first. "
-        "Never removes dishes from the same restaurant (use mode=set, quantity=0 for that).",
+        "Accepted only after this switch was refused once (CART_RESTAURANT_MISMATCH) and the "
+        "user agreed. Never removes dishes from the same restaurant (use mode=set, quantity=0).",
     )
     exclude_allergens: AllergenWords = Field(
         default=[], description="Allergens stated in chat, added to the profile's for this call"
@@ -131,6 +132,59 @@ class CartOut(BaseModel):
     total_display: str
     eta_min: int | None
     version: int
+
+
+# --- Recent cart (restore with one tap) -----------------------------------------------------
+
+
+class RecentLine(BaseModel):
+    dish_id: str
+    name: str
+    quantity: int
+    unit_price: Rupees = Field(description="Today's price")
+    line_total: Rupees
+    line_total_display: str
+    restorable: bool
+    reason: str | None = Field(description="Why it cannot be restored, when restorable=false")
+
+
+class RecentCart(BaseModel):
+    """The newest of the user's last replaced cart and their last order."""
+
+    key: str = Field(description="Pass to restore, so it restores exactly what was shown")
+    source: Literal["replaced_cart", "order"]
+    at: datetime
+    order_id: str | None
+    order_status: str | None
+    restaurant_id: str
+    restaurant_name: str
+    items: list[RecentLine]
+    restorable_count: int
+    total: Rupees = Field(description="Of the restorable lines, at today's prices")
+    total_display: str
+
+
+class RecentOut(BaseModel):
+    recent: RecentCart | None
+
+
+class RestoreIn(BaseModel):
+    key: Annotated[str, Field(max_length=80)]
+
+
+class SkippedLine(BaseModel):
+    dish_id: str
+    name: str
+    reason: str
+
+
+class RestoreOut(BaseModel):
+    cart: CartOut
+    restored: int
+    skipped: list[SkippedLine]
+    saved_previous: bool = Field(
+        description="The cart that was there is now the recent cart, so it can be restored back"
+    )
 
 
 # --- Orders ---------------------------------------------------------------------------------
