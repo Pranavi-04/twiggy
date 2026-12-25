@@ -165,6 +165,23 @@ async def test_search_text_matches_dishes(client: AsyncClient) -> None:
     assert names and all("Chicken Biryani" in n for n in names)
 
 
+async def test_a_diet_sent_as_the_cuisine_is_a_diet(client: AsyncClient) -> None:
+    """Genie searched cuisine="Jain" for "jain food, gluten free" and found nothing."""
+
+    async def dishes(h: dict[str, str], **params: Any) -> list[dict[str, Any]]:
+        r = await client.get("/api/restaurants/search", headers=h, params=params | {"limit": 20})
+        return [d for hit in r.json()["results"] for d in hit["dishes"]]
+
+    jain = await user(client, diet="jain", allergens=["gluten"], city="Pune")
+    found = await dishes(jain, cuisine="Jain")
+    assert found and all(d["jain_friendly"] and "gluten" not in d["allergens"] for d in found)
+    # It can only tighten the profile, never loosen it.
+    assert all(d["jain_friendly"] for d in await dishes(jain, cuisine="non-veg"))
+    meat = await user(client, diet="nonveg", city="Pune")
+    found = await dishes(meat, cuisine="vegetarian")
+    assert found and all(d["veg_type"] == "veg" for d in found)
+
+
 async def test_empty_search_explains_why(client: AsyncClient) -> None:
     h = await user(client, diet="veg", allergens=["tree_nut"], city="Mumbai")
     r = await client.get(

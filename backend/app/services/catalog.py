@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.clock import clock
 from app.config import get_settings
 from app.domain.allergens import infer_allergens, parse_allergens
-from app.domain.diet import effective_veg_type
+from app.domain.diet import effective_veg_type, normalize_diet
 from app.domain.eta import distance_km, eta_minutes
 from app.domain.hours import is_within_hours
 from app.domain.safety import Restrictions, Violation, check_dish
@@ -284,6 +284,12 @@ def restrictions_for(ctx: UserContext, diet: str | None, extra: list[str]) -> Re
 
 async def search(session: AsyncSession, ctx: UserContext, p: SearchParams) -> SearchResult:
     restr = restrictions_for(ctx, p.diet, p.exclude_allergens)
+    cuisine = p.cuisine
+    if cuisine and (named_diet := normalize_diet(cuisine)):
+        # Models send cuisine="Jain". No restaurant has a diet as its cuisine, so filtering by it
+        # finds nothing; what the user means is a (stricter) diet.
+        restr = restr.tightened(diet=named_diet)
+        cuisine = None
     rows = (
         await session.execute(
             select(Dish, Restaurant)
@@ -336,12 +342,12 @@ async def search(session: AsyncSession, ctx: UserContext, p: SearchParams) -> Se
         stages.append(
             (f"safe for a {restr.diet} diet without your allergens", lambda c: not c.violations)
         )
-    if p.cuisine:
-        want = _stem(p.cuisine.strip().lower())
-        applied["cuisine"] = p.cuisine
+    if cuisine:
+        want = _stem(cuisine.strip().lower())
+        applied["cuisine"] = cuisine
         stages.append(
             (
-                f"cuisine '{p.cuisine}'",
+                f"cuisine '{cuisine}'",
                 lambda c: want in tokens(c.rest.cuisine) or want in c.rest.cuisine.lower(),
             )
         )
