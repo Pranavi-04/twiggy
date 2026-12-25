@@ -20,10 +20,12 @@ from app.schemas_commerce import (
     RestoreOut,
     SearchParams,
     SearchResult,
+    SuggestionsOut,
     UsualsOut,
     UsualsParams,
 )
 from app.services import cart, catalog, orders, usuals
+from app.services import suggestions as suggest
 
 router = APIRouter()
 
@@ -47,6 +49,13 @@ async def menu(
     return await catalog.menu(
         session, ctx, restaurant_id, params.include_unsafe, params.diet, params.exclude_allergens
     )
+
+
+@router.get("/suggestions", tags=["restaurants"])
+async def suggestions(ctx: Ctx, session: Session) -> SuggestionsOut:
+    """Up to 3 dishes for the time of day and the weather in the user's city. All are safe for
+    the profile, within its budget and orderable now."""
+    return await suggest.suggestions(session, ctx)
 
 
 # --- Cart -----------------------------------------------------------------------------------

@@ -119,6 +119,12 @@ export interface RestoreOut {
   saved_previous: boolean;
 }
 
+/** GET /api/suggestions: dishes for the time of day and the weather. */
+export interface Suggestions {
+  headline: string;
+  dishes: { dish_id: string; name: string; restaurant_name: string; price_display: string; message: string }[];
+}
+
 export interface OrderEvent {
   status: string;
   at: string;

@@ -1,5 +1,6 @@
-import { useEffect, useRef, type FormEvent, type RefObject } from "react";
-import type { ChatMessage, Confirmation, RepeatOption, TraceItem } from "../types";
+import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
+import { get } from "../api";
+import type { ChatMessage, Confirmation, RepeatOption, Suggestions, TraceItem } from "../types";
 import { ConfirmCard } from "./CartPanel";
 import { OrderStatusCards } from "./OrderStatusCards";
 import { Button, Chip } from "./ui";
@@ -9,6 +10,55 @@ const EXAMPLES = [
   "Paneer biryani for two",
   "A light Jain lunch",
 ];
+
+const SUGGESTION_CLASS =
+  "rounded-lg bg-white px-3 py-2 text-left text-sm text-stone-700 ring-1 ring-stone-200 hover:bg-stone-50";
+
+/** The empty chat: dishes for the time of day and the weather, or fixed examples when there
+ *  are none (or the call fails). Mounted per empty chat, so each new chat loads fresh ones. */
+function Welcome({ onSend }: { onSend: (text: string) => void }) {
+  const [suggestions, setSuggestions] = useState<Suggestions | null>(null);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    let live = true;
+    get<Suggestions>("/api/suggestions")
+      .then((s) => live && setSuggestions(s))
+      .catch(() => {})
+      .finally(() => live && setLoading(false));
+    return () => {
+      live = false;
+    };
+  }, []);
+  return (
+    <div className="mx-auto max-w-md space-y-4 pt-10 text-center">
+      {suggestions && <p className="text-sm font-medium text-brand-700">{suggestions.headline}</p>}
+      <p className="text-lg font-medium text-stone-800">What would you like to eat?</p>
+      <p className="text-sm text-stone-500">
+        Genie suggests dishes with a preview. Confirm to order, or add them to your cart for later. Nothing is
+        ordered until you confirm.
+      </p>
+      {!loading && (
+        <div className="flex flex-col gap-2" data-testid="suggestions">
+          {suggestions?.dishes.length
+            ? suggestions.dishes.map((d) => (
+                <button key={d.dish_id} type="button" onClick={() => onSend(d.message)} className={SUGGESTION_CLASS}>
+                  <span className="flex justify-between gap-3">
+                    <span className="font-medium text-stone-900">{d.name}</span>
+                    <span className="tabular-nums">{d.price_display}</span>
+                  </span>
+                  <span className="text-xs text-stone-500">{d.restaurant_name}</span>
+                </button>
+              ))
+            : EXAMPLES.map((ex) => (
+                <button key={ex} type="button" onClick={() => onSend(ex)} className={SUGGESTION_CLASS}>
+                  {ex}
+                </button>
+              ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function argText(v: unknown): string {
   if (Array.isArray(v)) return v.join(", ");
@@ -206,27 +256,7 @@ export function Chat({
   return (
     <section className="flex h-full flex-col" aria-label="Chat with Genie">
       <div className="flex-1 space-y-4 overflow-y-auto p-4" aria-live="polite">
-        {messages.length === 0 && (
-          <div className="mx-auto max-w-md space-y-4 pt-10 text-center">
-            <p className="text-lg font-medium text-stone-800">What would you like to eat?</p>
-            <p className="text-sm text-stone-500">
-              Genie suggests dishes with a preview. Confirm to order, or add them to your cart for later. Nothing is
-              ordered until you confirm.
-            </p>
-            <div className="flex flex-col gap-2">
-              {EXAMPLES.map((ex) => (
-                <button
-                  key={ex}
-                  type="button"
-                  onClick={() => onSend(ex)}
-                  className="rounded-lg bg-white px-3 py-2 text-left text-sm text-stone-700 ring-1 ring-stone-200 hover:bg-stone-50"
-                >
-                  {ex}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        {messages.length === 0 && <Welcome onSend={onSend} />}
         {messages.map((m, i) => (
           <Bubble
             key={m.id}

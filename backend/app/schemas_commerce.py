@@ -292,3 +292,21 @@ class UsualsOut(BaseModel):
         "allergens (or the diet / exclude_allergens passed with this call)"
     )
     note: str | None = None
+
+
+# --- Suggestions ----------------------------------------------------------------------------
+
+
+class SuggestedDish(BaseModel):
+    dish_id: str
+    name: str
+    restaurant_name: str
+    price_display: str
+    message: str = Field(description="What to send Genie to ask for this dish")
+
+
+class SuggestionsOut(BaseModel):
+    headline: str = Field(description='E.g. "Good evening! It\'s raining in Mumbai."')
+    slot: Literal["breakfast", "lunch", "snack", "dinner", "late_night"]
+    weather: Literal["rain", "hot", "cold", "normal"]
+    dishes: list[SuggestedDish] = Field(description="At most 3, best fit first")

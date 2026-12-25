@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     live_events_enabled: bool = True
     order_events_poll_seconds: float = 10.0
 
+    # Weather for the suggestions on the empty chat (Open-Meteo, no key). Sends only the city
+    # centre. When off or unreachable, suggestions follow the time of day alone.
+    weather_enabled: bool = True
+
     # Admin endpoints (toggle a restaurant open/closed for tests). Disabled when empty.
     admin_token: str = ""
 

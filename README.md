@@ -360,6 +360,15 @@ the MCP tool `get_order_history` return the top 3, with today's prices and `orde
 Every usual is re-checked against today's profile. A usual with a dish the user can no longer
 eat is left out and counted in `hidden_unsafe`, so a changed profile always wins over history.
 
+### Suggestions for the time and the weather
+
+`GET /api/suggestions` returns up to 3 dishes for the time of day (India time) and the weather in
+the user's city, for example Pav Bhaji on a rainy evening. Each is safe for the profile, within
+its budget and orderable now. The web app shows them on an empty chat; tapping one asks Genie for
+it. The weather comes from [Open-Meteo](https://open-meteo.com) (no key; check its terms before
+commercial use). Only the city centre is sent, never an address. If it is off
+(`WEATHER_ENABLED=false`) or unreachable, suggestions follow the time of day alone.
+
 ### Live order tracking
 
 `GET /api/orders/{id}/events` is a Server-Sent Events stream. Only the order's owner can read it;
