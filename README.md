@@ -374,6 +374,16 @@ it. The weather comes from [Open-Meteo](https://open-meteo.com) (no key; check i
 commercial use). Only the city centre is sent, never an address. If it is off
 (`WEATHER_ENABLED=false`) or unreachable, suggestions follow the time of day alone.
 
+### Voice
+
+The mic button turns speech (English or Hinglish) into a message, and "Read aloud" speaks
+Genie's replies. Both use the browser's Web Speech API, so nothing passes through Twiggy's
+server, but the browser may send the audio to its own speech service. The page must be on HTTPS
+or localhost, and the mic button is hidden in browsers without speech recognition. **Speech never
+confirms an order:** while Genie waits for a yes, spoken words only fill the box and the user
+taps Send or Confirm. Tests with a fake speech engine: `npm run dev`, then
+`TWIGGY_URL=http://localhost:5173 npx playwright test e2e/voice.spec.ts`.
+
 ### Live order tracking
 
 `GET /api/orders/{id}/events` is a Server-Sent Events stream. Only the order's owner can read it;

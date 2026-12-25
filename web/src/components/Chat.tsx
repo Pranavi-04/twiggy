@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type RefObject } from "rea
 import { get } from "../api";
 import type { ChatMessage, Confirmation, RepeatOption, Suggestions, TraceItem } from "../types";
 import { ConfirmCard } from "./CartPanel";
+import { useMic } from "../useVoice";
 import { OrderStatusCards } from "./OrderStatusCards";
 import { Button, Chip } from "./ui";
 
@@ -246,9 +247,29 @@ export function Chat({
     end.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages]);
 
+  // Speech never confirms an order: while Genie waits for a yes (or a failed turn leaves that
+  // unclear), the words only fill the box and the user taps Send or Confirm.
+  const last = messages[messages.length - 1];
+  const holdSpeech = Boolean(pending || last?.error);
+  const [heard, setHeard] = useState(false);
+  const mic = useMic({
+    onText: setInput,
+    onDone: (text) => {
+      if (holdSpeech || busy) {
+        setHeard(true);
+        inputRef.current?.focus();
+      } else {
+        onSend(text);
+        setInput("");
+      }
+    },
+  });
+
   function submit(e: FormEvent) {
     e.preventDefault();
     if (!input.trim() || busy) return;
+    mic.cancel();
+    setHeard(false);
     onSend(input);
     setInput("");
   }
@@ -271,6 +292,11 @@ export function Chat({
         ))}
         <div ref={end} />
       </div>
+      {(mic.error || (heard && input && holdSpeech)) && (
+        <p role="status" className="border-t border-stone-200 bg-white px-3 pt-2 text-xs text-stone-600" data-testid="voice-note">
+          {mic.error ?? "Check what I heard, then tap Send."}
+        </p>
+      )}
       <form onSubmit={submit} className="flex items-end gap-2 border-t border-stone-200 bg-white p-3">
         <label htmlFor="chat-input" className="sr-only">
           Message Genie
@@ -281,13 +307,30 @@ export function Chat({
           data-testid="chat-input"
           rows={1}
           className="max-h-32 min-h-10 flex-1 resize-none rounded-lg border border-stone-300 px-3 py-2 text-sm focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 focus:outline-none"
-          placeholder={pending ? 'Reply "yes" to order, or ask for a change…' : "e.g. something spicy under ₹300"}
+          placeholder={mic.listening ? "Listening…" : pending ? 'Reply "yes" to order, or ask for a change…' : "e.g. something spicy under ₹300"}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) submit(e);
           }}
         />
+        {mic.supported && (
+          <Button
+            variant="secondary"
+            className={mic.listening ? "animate-pulse ring-2 ring-red-500" : ""}
+            onClick={() => {
+              setHeard(false);
+              mic.toggle();
+            }}
+            disabled={busy}
+            aria-pressed={mic.listening}
+            aria-label={mic.listening ? "Stop listening" : "Speak"}
+            title="Speak in English or Hinglish. Your browser may send the audio to its own speech service."
+            data-testid="mic-button"
+          >
+            <span aria-hidden>🎤</span>
+          </Button>
+        )}
         <Button type="submit" disabled={busy || !input.trim()} data-testid="send-button">
           {busy ? "…" : "Send"}
         </Button>

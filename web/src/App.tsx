@@ -7,6 +7,7 @@ import { AuthScreen } from "./components/AuthScreen";
 import { Button, Chip, allergenLabel } from "./components/ui";
 import { DIET_LABELS, type Cart, type Profile } from "./types";
 import { useGenie } from "./useGenie";
+import { useReadAloud } from "./useVoice";
 
 function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile: (p: Profile) => void; onLogout: () => void }) {
   const [cart, setCart] = useState<Cart | null>(null);
@@ -14,6 +15,7 @@ function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile
   const [input, setInput] = useState("");
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const genie = useGenie(setCart);
+  const readAloud = useReadAloud(genie.messages);
 
   const refreshCart = useCallback(() => get<Cart>("/api/cart").then(setCart).catch(() => {}), []);
   useEffect(() => {
@@ -43,7 +45,19 @@ function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile
           ))}
           {profile.budget_display && <Chip>budget {profile.budget_display}</Chip>}
         </div>
-        <Button variant="ghost" onClick={genie.newChat} disabled={genie.busy}>
+        {readAloud.supported && (
+          <Button variant="ghost" onClick={readAloud.toggle} aria-pressed={readAloud.on} data-testid="read-aloud">
+            <span aria-hidden>{readAloud.on ? "🔊" : "🔇"}</span> Read aloud
+          </Button>
+        )}
+        <Button
+          variant="ghost"
+          onClick={() => {
+            readAloud.stop();
+            genie.newChat();
+          }}
+          disabled={genie.busy}
+        >
           New chat
         </Button>
         <Button variant="secondary" onClick={() => setShowProfile(true)}>
