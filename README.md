@@ -634,9 +634,17 @@ fallbacks. Files are in `backend/evals/results/`, named by date:
 
 ---
 
+## Author
+
+Built by one person, Srinivasula Pranavi, using two GitHub accounts:
+[Pranavi-04](https://github.com/Pranavi-04) owns this repository and merges the pull requests, and
+[spranavi-arch](https://github.com/spranavi-arch) is the account the commits are linked to.
+
+---
+
 ## AI usage log
 
-**Building it.** Claude Code was used throughout. All 25 non-merge commits up to 26 December carry a
+**Building it.** Claude Code was used throughout. Every non-merge commit up to 26 December carries a
 `Co-Authored-By: Claude` line, so `git log` shows exactly where.
 
 | Dates (2026) | Assistant | Work it helped with |
