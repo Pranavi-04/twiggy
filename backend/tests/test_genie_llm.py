@@ -143,6 +143,18 @@ async def test_a_stalled_call_times_out_and_falls_back(monkeypatch: pytest.Monke
     assert reply.model == "p/backup"
 
 
+async def test_a_timeout_is_not_retried_on_the_same_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Three waits per model, on every tool round, kept a live chat "thinking" for minutes.
+    clock = [1000.0]
+    monkeypatch.setattr(llm_module, "_now", lambda: clock[0])
+    c = client_with({"p/main": [TimeoutError(), "back"], "p/backup": ["b1", "b2"]}, monkeypatch)
+    assert (await c.complete([], None, lambda _: None)).content == "b1"
+    assert (await c.complete([], None, lambda _: None)).content == "b2"
+    assert c.tried == ["p/main", "p/backup", "p/backup"]  # type: ignore[attr-defined]
+    clock[0] += 61
+    assert (await c.complete([], None, lambda _: None)).content == "back"
+
+
 def test_gemini_key_is_passed_only_to_gemini() -> None:
     settings = get_settings().model_copy(update={"gemini_api_key": "k"})
     c = LiteLLMClient(settings=settings)

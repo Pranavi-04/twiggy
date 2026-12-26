@@ -587,8 +587,8 @@ fallbacks. Files are in `backend/evals/results/`, named by date:
 - A diet sent as the cuisine ("Jain", "vegetarian") found no restaurants. Search now treats it as
   a diet, which can only tighten the profile. The model did not repeat that call in the re-run, so
   the regression test is what covers it.
-- A streaming call that never answered could hold a turn for minutes. The 60 s timeout now covers
-  each whole call.
+- A streaming call that never answered could hold a turn for minutes. A timeout now covers each
+  whole call (20 s), and a model that times out is skipped for a minute instead of retried.
 
 ---
 

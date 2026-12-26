@@ -18,6 +18,7 @@ log = logging.getLogger(__name__)
 _sleep = asyncio.sleep  # patched in tests
 _now = time.monotonic  # patched in tests
 MAX_COOLDOWN_S = 3600.0
+STALL_COOLDOWN_S = 60.0
 
 Message = dict[str, Any]
 OnToken = Callable[[str], None]
@@ -131,6 +132,11 @@ class LiteLLMClient:
                     log.warning("Genie LLM call failed (attempt %d) %s", attempt + 1, last_error)
                     if emitted:  # the user already saw part of a reply: do not repeat it
                         raise LLMUnavailable(last_error) from exc
+                    if _timed_out(exc):
+                        # Waiting out the same model again would hold the user for minutes:
+                        # go to the next one, and skip this one for the rest of the turn.
+                        self.cooling_until[model] = _now() + STALL_COOLDOWN_S
+                        break
                     if not _retryable(exc):
                         break  # e.g. bad key or unknown model: try the next model
                     if (wait := _long_retry_delay(exc)) is not None:
@@ -221,14 +227,17 @@ def _long_retry_delay(exc: Exception) -> float | None:
     return None
 
 
+def _timed_out(exc: Exception) -> bool:
+    return isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__
+
+
 def _retryable(exc: Exception) -> bool:
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         return status == 429 or status >= 500
     name = type(exc).__name__
     return any(
-        k in name
-        for k in ("RateLimit", "ServiceUnavailable", "InternalServer", "Timeout", "APIConnection")
+        k in name for k in ("RateLimit", "ServiceUnavailable", "InternalServer", "APIConnection")
     )
 
 

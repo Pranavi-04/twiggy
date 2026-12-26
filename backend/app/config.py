@@ -75,7 +75,8 @@ class Settings(BaseSettings):
     genie_llm_retries: int = 2  # per model, with backoff, for 429/503-style errors
     gemini_api_key: str = ""
     genie_max_tool_rounds: int = 8  # model -> tools round trips per user message
-    genie_llm_timeout_seconds: float = 60.0
+    # Calls normally take 1-3 s. One that is still silent after this goes to the next model.
+    genie_llm_timeout_seconds: float = 20.0
     # Sampling temperature. Gemini 3 models loop and reason worse below 1.0 (LiteLLM warns and
     # Google recommends the default 1.0), so they get their own setting.
     genie_temperature: float = 0.0

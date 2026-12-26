@@ -151,6 +151,15 @@ def test_next_order_drops_only_the_order_limits() -> None:
         ("1.5k budget", 1500),
         ("under 5k", 5000),
         ("under 300 or under 250", 250),
+        # Regression (live chat): these left the old limit in place.
+        ("make max total as 1000", 1000),
+        ("max total as 1k", 1000),
+        ("change budget to 1000", 1000),
+        ("raise my budget to ₹1,000", 1000),
+        ("increase the limit from 300 to 1000", 1000),
+        ("maximum price is 800", 800),
+        ("maximum of 12 pieces", None),
+        ("within 120 min", None),  # was read as ₹12
         # Not money:
         ("under 30 min", None),
         ("within 45 mins", None),
