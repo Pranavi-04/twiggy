@@ -414,6 +414,7 @@ async def search(session: AsyncSession, ctx: UserContext, p: SearchParams) -> Se
             SearchHit(
                 restaurant=restaurant_out(top[0].rest, ctx, eta),
                 dishes=[dish_out(c.dish, c.rest, ctx, c.violations) for c in top],
+                more_dishes=len(group) - len(top),
             )
         )
     if not hits and note is None:

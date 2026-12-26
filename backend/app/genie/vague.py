@@ -200,6 +200,20 @@ def asks_for_food(text: str) -> bool:
     return bool(_OPEN_REQUEST.search(text)) and not (wants_to_add(text) or edits_cart(text))
 
 
+_NAMED_DISH = re.compile(
+    r"^\s*(?:i['\u2019]?d like|i would like|(?:i )?want|get me|order)\s+(?:an? |the )?"
+    r"(.+?)\s+from\s+(.+?)[\s.!]*$",
+    re.I,
+)
+
+
+def named_dish(text: str) -> tuple[str, str] | None:
+    """("Lemon Rice (Special)", "Chaat Hub 1") from "I'd like Lemon Rice (Special) from Chaat Hub
+    1", which is what a tapped suggestion sends. The caller checks both against the catalogue."""
+    m = _NAMED_DISH.match(text)
+    return (m.group(1).strip(), m.group(2).strip()) if m else None
+
+
 def starts_new_order(text: str) -> bool:
     """True when the message asks for a new order rather than editing the pending one."""
     text = normalize(text)

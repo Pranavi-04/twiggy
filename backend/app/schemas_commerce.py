@@ -77,7 +77,12 @@ class RestaurantOut(BaseModel):
 
 class SearchHit(BaseModel):
     restaurant: RestaurantOut
-    dishes: list[DishOut]
+    dishes: list[DishOut] = Field(description="The best matches, at most 5")
+    more_dishes: int = Field(
+        0,
+        description="Matching dishes not listed here. Call get_menu before telling the user this "
+        "restaurant does not have a dish.",
+    )
 
 
 class SearchResult(BaseModel):

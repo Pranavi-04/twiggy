@@ -235,7 +235,8 @@ async def search_restaurants(
     sort: Literal["relevance", "rating", "eta", "price"] = "relevance",
     limit: Annotated[int, Field(ge=1, le=20, description="Max restaurants.")] = 5,
 ) -> Annotated[CallToolResult, SearchResult]:
-    """Find open restaurants in the user's city and their best matching dishes.
+    """Find open restaurants in the user's city and their best matching dishes (at most 5 each;
+    more_dishes counts the rest, which get_menu lists).
 
     Always applies the user's profile diet and allergens: unsafe dishes are left out (or, with
     include_unsafe, marked safe_for_you=false). Closed restaurants are left out. Each dish has a

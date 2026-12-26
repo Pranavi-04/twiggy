@@ -155,6 +155,25 @@ async def test_a_timeout_is_not_retried_on_the_same_model(monkeypatch: pytest.Mo
     assert (await c.complete([], None, lambda _: None)).content == "back"
 
 
+async def test_the_last_model_left_gets_a_second_chance_after_a_stall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression (live): the main model was out of quota, the backup stalled once, and Genie
+    # gave up although the backup answered a moment later.
+    c = client_with({"p/main": [Quota(9000)], "p/backup": [TimeoutError(), "ok"]}, monkeypatch)
+    assert (await c.complete([], None, lambda _: None)).content == "ok"
+    assert c.tried == ["p/main", "p/backup", "p/backup"]  # type: ignore[attr-defined]
+
+
+async def test_a_second_stall_gives_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    c = client_with(
+        {"p/main": [Quota(9000)], "p/backup": [TimeoutError(), TimeoutError(), "late"]}, monkeypatch
+    )
+    with pytest.raises(LLMUnavailable):
+        await c.complete([], None, lambda _: None)
+    assert c.tried == ["p/main", "p/backup", "p/backup"]  # type: ignore[attr-defined]
+
+
 def test_gemini_key_is_passed_only_to_gemini() -> None:
     keys = {"gemini_api_key": "k", "gemini_api_key_second": ""}
     c = LiteLLMClient(settings=get_settings().model_copy(update=keys))
