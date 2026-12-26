@@ -107,10 +107,29 @@ async def test_a_veg_host_orders_a_friends_chicken(
 
     after = await friend.ok("GET", f"/groups/{code}")
     assert after["status"] == "ORDERED" and after["order"]["status"] == "PLACED"
-    # The order is the host's alone, and the host's own cart was not touched.
+    # The order is the host's alone, and the dish it started from left the host's cart.
     await friend.refused("ORDER_NOT_FOUND", "GET", f"/orders/{order['order_id']}")
     assert await orders_of(seeded, friend) == []
-    assert (await host.ok("GET", "/cart"))["item_count"] == 1
+    assert (await host.ok("GET", "/cart"))["items"] == []
+
+
+async def test_only_the_hosts_ordered_dishes_leave_their_cart(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    d = await dishes(seeded)
+    host = await person(client, "Asha")
+    friend = await person(client, "Ravi")
+    await host.ok("POST", "/cart/items", {"dish_id": d.veg, "quantity": 3})
+    await host.ok("POST", "/cart/items", {"dish_id": d.meat})
+    await friend.ok("POST", "/cart/items", {"dish_id": d.veg})
+    code = await start(host, d)  # the host's share is one veg dish
+    await friend.ok("POST", f"/groups/{code}/join")
+    await friend.put(code, d.meat, 1)
+    pv = await host.ok("POST", f"/groups/{code}/preview")
+    await host.ok("POST", "/orders", {"confirmation_id": pv["confirmation_id"]})
+    cart = await host.ok("GET", "/cart")
+    assert {i["dish_id"]: i["quantity"] for i in cart["items"]} == {d.veg: 2, d.meat: 1}
+    assert (await friend.ok("GET", "/cart"))["item_count"] == 1, "a friend's cart is their own"
 
 
 async def test_each_persons_allergens_count(client: AsyncClient, seeded: AsyncEngine) -> None:

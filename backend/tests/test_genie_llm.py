@@ -26,7 +26,7 @@ def client_with(outcomes: dict[str, list[Any]], monkeypatch: pytest.MonkeyPatch)
     client = LiteLLMClient(settings=settings)
     tried: list[str] = []
 
-    async def once(model: str, messages: Any, tools: Any, on_token: Any) -> LLMReply:
+    async def once(model: str, messages: Any, tools: Any, on_token: Any, key: Any) -> LLMReply:
         tried.append(model)
         result = outcomes[model].pop(0)
         if isinstance(result, Exception):
@@ -133,7 +133,7 @@ async def test_a_stalled_call_times_out_and_falls_back(monkeypatch: pytest.Monke
     )
     c = LiteLLMClient(settings=settings)
 
-    async def once(model: str, messages: Any, tools: Any, on_token: Any) -> LLMReply:
+    async def once(model: str, messages: Any, tools: Any, on_token: Any, key: Any) -> LLMReply:
         if model == "p/main":
             await asyncio.sleep(30)
         return LLMReply(content="backup", model=model)
@@ -143,11 +143,86 @@ async def test_a_stalled_call_times_out_and_falls_back(monkeypatch: pytest.Monke
     assert reply.model == "p/backup"
 
 
+async def test_a_timeout_is_not_retried_on_the_same_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Three waits per model, on every tool round, kept a live chat "thinking" for minutes.
+    clock = [1000.0]
+    monkeypatch.setattr(llm_module, "_now", lambda: clock[0])
+    c = client_with({"p/main": [TimeoutError(), "back"], "p/backup": ["b1", "b2"]}, monkeypatch)
+    assert (await c.complete([], None, lambda _: None)).content == "b1"
+    assert (await c.complete([], None, lambda _: None)).content == "b2"
+    assert c.tried == ["p/main", "p/backup", "p/backup"]  # type: ignore[attr-defined]
+    clock[0] += 61
+    assert (await c.complete([], None, lambda _: None)).content == "back"
+
+
 def test_gemini_key_is_passed_only_to_gemini() -> None:
-    settings = get_settings().model_copy(update={"gemini_api_key": "k"})
+    keys = {"gemini_api_key": "k", "gemini_api_key_second": ""}
+    c = LiteLLMClient(settings=get_settings().model_copy(update=keys))
+    assert c._api_keys("gemini/x") == ["k"]
+    assert c._api_keys("groq/y") == [None]
+
+
+async def test_the_second_key_takes_over_when_the_first_is_out_of_quota(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = get_settings().model_copy(
+        update={
+            "genie_model": "gemini/main",
+            "genie_fallback_models": ["gemini/backup"],
+            "gemini_api_key": "first-secret",
+            "gemini_api_key_second": "second-secret",
+        }
+    )
     c = LiteLLMClient(settings=settings)
-    assert c._api_key("gemini/x") == "k"
-    assert c._api_key("groq/y") is None
+    tried: list[tuple[str, str]] = []
+    broken: dict[tuple[str, str], Exception] = {("gemini/main", "first-secret"): Quota(9000)}
+
+    async def once(model: str, messages: Any, tools: Any, on_token: Any, key: Any) -> LLMReply:
+        tried.append((model, key))
+        if error := broken.get((model, key)):
+            raise error
+        return LLMReply(content="ok", model=model)
+
+    monkeypatch.setattr(c, "_complete_once", once)
+    # The same, best model on the second key, and the first key is not tried again.
+    assert (await c.complete([], None, lambda _: None)).model == "gemini/main"
+    assert (await c.complete([], None, lambda _: None)).model == "gemini/main"
+    assert tried == [
+        ("gemini/main", "first-secret"),
+        ("gemini/main", "second-secret"),
+        ("gemini/main", "second-secret"),
+    ]
+    # Both keys out: the fallback model, on the first key.
+    broken["gemini/main", "second-secret"] = Quota(9000)
+    assert (await c.complete([], None, lambda _: None)).model == "gemini/backup"
+    assert tried[-1] == ("gemini/backup", "first-secret")
+    assert "secret" not in caplog.text, "keys are never logged"
+
+
+async def test_a_stalled_model_is_not_tried_on_the_other_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = get_settings().model_copy(
+        update={
+            "genie_model": "gemini/main",
+            "genie_fallback_models": ["gemini/backup"],
+            "gemini_api_key": "a",
+            "gemini_api_key_second": "b",
+        }
+    )
+    c = LiteLLMClient(settings=settings)
+    tried: list[str] = []
+
+    async def once(model: str, messages: Any, tools: Any, on_token: Any, key: Any) -> LLMReply:
+        tried.append(model)
+        if model == "gemini/main":
+            raise TimeoutError
+        return LLMReply(content="ok", model=model)
+
+    monkeypatch.setattr(c, "_complete_once", once)
+    await c.complete([], None, lambda _: None)
+    await c.complete([], None, lambda _: None)
+    assert tried == ["gemini/main", "gemini/backup", "gemini/backup"]
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { errorMessage, get, post } from "../api";
+import { del, errorMessage, get, post } from "../api";
 import type { Cart, CartLine, Confirmation, Group, Order } from "../types";
 import { RecentCartButton } from "./RecentCart";
 import { Button, Chip, ErrorNote } from "./ui";
@@ -99,8 +99,17 @@ const LABEL: Record<string, string> = {
 };
 const done = (s: string) => s === "DELIVERED" || s === "CANCELLED";
 
-/** Polls the order every 3 s until it is delivered or cancelled. */
-export function OrderCard({ initial, onChange }: { initial: Order; onChange?: (o: Order) => void }) {
+/** Polls the order every 3 s until it is delivered or cancelled. `details` adds the date and the
+ *  dishes, for the order history. */
+export function OrderCard({
+  initial,
+  onChange,
+  details = false,
+}: {
+  initial: Order;
+  onChange?: (o: Order) => void;
+  details?: boolean;
+}) {
   const [order, setOrder] = useState(initial);
   const [error, setError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -140,6 +149,11 @@ export function OrderCard({ initial, onChange }: { initial: Order; onChange?: (o
         <div>
           <h3 className="text-sm font-semibold text-stone-900">{order.restaurant_name}</h3>
           <p className="font-mono text-xs text-stone-500">{order.order_id}</p>
+          {details && (
+            <p className="text-xs text-stone-500">
+              {new Date(order.placed_at).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}
+            </p>
+          )}
         </div>
         <Chip tone={order.status === "CANCELLED" ? "red" : order.status === "DELIVERED" ? "green" : "brand"}>
           <span data-testid="order-status">{LABEL[order.status] ?? order.status}</span>
@@ -152,6 +166,7 @@ export function OrderCard({ initial, onChange }: { initial: Order; onChange?: (o
           ))}
         </ol>
       )}
+      {details && <Lines items={order.items} />}
       <div className="flex items-center justify-between text-sm">
         <span className="text-stone-600">
           {order.items.reduce((n, i) => n + i.quantity, 0)} items · {order.total_display}
@@ -198,6 +213,30 @@ function StartGroupButton({ cart, disabled }: { cart: Cart; disabled: boolean })
   );
 }
 
+/** Empties the cart in one tap. The server keeps it, so "Restore previous cart" undoes it. */
+function ClearCartButton({ disabled, onCleared }: { disabled: boolean; onCleared: (cart: Cart) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function clear() {
+    setBusy(true);
+    setError(null);
+    try {
+      onCleared(await del<Cart>("/api/cart"));
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Button variant="danger" className="w-full" onClick={clear} disabled={disabled || busy} data-testid="clear-cart">
+        Clear cart
+      </Button>
+      {error && <ErrorNote>{error}</ErrorNote>}
+    </>
+  );
+}
+
 export function CartPanel({
   cart,
   confirmation,
@@ -206,7 +245,7 @@ export function CartPanel({
   onConfirm,
   onAddToCart,
   onChange,
-  onCartRestored,
+  onCartChanged,
 }: {
   cart: Cart | null;
   confirmation: Confirmation | null;
@@ -215,7 +254,7 @@ export function CartPanel({
   onConfirm: () => void;
   onAddToCart: () => void;
   onChange: () => void;
-  onCartRestored: (cart: Cart) => void;
+  onCartChanged: (cart: Cart) => void;
 }) {
   const empty = !cart || cart.items.length === 0;
   return (
@@ -238,9 +277,10 @@ export function CartPanel({
               </span>
             </div>
             <StartGroupButton cart={cart!} disabled={busy || confirmation !== null} />
+            <ClearCartButton disabled={busy} onCleared={onCartChanged} />
           </>
         )}
-        <RecentCartButton cart={cart} disabled={busy} onRestored={onCartRestored} />
+        <RecentCartButton cart={cart} disabled={busy} onRestored={onCartChanged} />
       </section>
 
       {confirmation && (

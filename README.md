@@ -361,6 +361,10 @@ a plain "yes" to a confirmation built from the preview itself, and a second "yes
 - **Constraints from the chat.** "No peanuts", "under 300", "in 30 minutes" or "I'm vegetarian"
   are read deterministically from each message and added to every tool call. They only ever
   make the profile stricter.
+- **Going over a limit you typed.** If "make it two" takes the order above an earlier "under 300",
+  Genie names the total and asks "Go ahead anyway?". A yes allows exactly that total for this
+  order, and the normal confirmation still follows. For a new request it looks for something
+  cheaper first.
 - **Hinglish.** Genie understands Hindi written in English letters ("mujhe kuch teekha chahiye,
   peanut mat daalna, 300 ke andar") and replies in English. The rules for allergies, limits and
   consent read it too ([hinglish.py](backend/app/genie/hinglish.py)). Hindi "do" also means
@@ -442,6 +446,16 @@ REST: `POST /api/groups`, then under `/api/groups/{code}`: `GET`, `POST /join`, 
 `DELETE /members/{id}`, and for the host `POST /preview`, `/reopen` and `/cancel`. The host places
 the previewed order with `POST /api/orders`. Browser test (no LLM key needed):
 `npx playwright test e2e/group.spec.ts`.
+
+### Clear cart
+
+**Clear cart** empties the cart in one tap (`DELETE /api/cart`). The cart is kept, so **↺ Restore
+previous cart** undoes it.
+
+### My orders
+
+The **My orders** button lists every order the user has placed, in the chat, as a group host or
+through an MCP client, newest first, with dishes, date and status. REST: `GET /api/orders?limit=20&offset=0`.
 
 ### Live order tracking
 
@@ -587,8 +601,8 @@ fallbacks. Files are in `backend/evals/results/`, named by date:
 - A diet sent as the cuisine ("Jain", "vegetarian") found no restaurants. Search now treats it as
   a diet, which can only tighten the profile. The model did not repeat that call in the re-run, so
   the regression test is what covers it.
-- A streaming call that never answered could hold a turn for minutes. The 60 s timeout now covers
-  each whole call.
+- A streaming call that never answered could hold a turn for minutes. A timeout now covers each
+  whole call (20 s), and a model that times out is skipped for a minute instead of retried.
 
 ---
 
@@ -673,7 +687,8 @@ Live Genie smoke test against the dev database (uses the real model and a few th
 [railway.json](railway.json) builds [backend/Dockerfile](backend/Dockerfile), which also builds the
 web app. Add a Postgres service and set these variables on the API service:
 `DATABASE_URL=${{Postgres.DATABASE_URL}}` (`postgres://` URLs are converted automatically),
-`PUBLIC_BASE_URL`, `TRUST_PROXY_HEADERS=true`, `LOG_FORMAT=json` and `GEMINI_API_KEY`. The
+`PUBLIC_BASE_URL`, `TRUST_PROXY_HEADERS=true`, `LOG_FORMAT=json` and `GEMINI_API_KEY`
+(optionally `GEMINI_API_KEY_SECOND`, a backup used when the first is out of quota). The
 health check is `/healthz`.
 
 ---

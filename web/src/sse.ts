@@ -24,6 +24,25 @@ export function getSse(path: string, lastEventId?: string | null, signal?: Abort
   return streamSse(path, { method: "GET", headers, signal });
 }
 
+/** The server pings every 15 s, so this much silence means the connection is dead (e.g. the
+ *  server restarted) even though the browser has not noticed. */
+const SILENCE_MS = 45_000;
+
+async function readOrFail<T>(read: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const silence = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new ApiError(504, { code: "NETWORK", message: "Lost the connection to Twiggy. Please try again." })),
+      SILENCE_MS,
+    );
+  });
+  try {
+    return await Promise.race([read, silence]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function* streamSse(path: string, init: RequestInit): AsyncGenerator<SseEvent> {
   const r = await fetch(path, init);
   if (r.status === 401) notifyUnauthorized();
@@ -41,7 +60,7 @@ async function* streamSse(path: string, init: RequestInit): AsyncGenerator<SseEv
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
   for (;;) {
-    const { value, done } = await reader.read();
+    const { value, done } = await readOrFail(reader.read());
     if (done) break;
     buffer += value;
     // Events end with a blank line; sse-starlette uses \r\n line endings.

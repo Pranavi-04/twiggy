@@ -155,10 +155,17 @@ _UNDER = (
     r"under|undr|unde|inder|unda|below|bellow|belo|less than|lesser than|within|withn|"
     r"max(?:imum)?|up ?to|not more than|budget(?: of| is)?"
 )
-_BUDGET = re.compile(
-    rf"\b(?:{_UNDER})\s*{_MONEY}(?!\s*(?:min|mins|minutes|hrs?|hours?)\b)",
+# Not a time, and not the first digits of one ("within 120 min" is not ₹12).
+_NOT_TIME = r"(?!\d)(?!\s*(?:min|mins|minutes|hrs?|hours?)\b)"
+_BUDGET = re.compile(rf"\b(?:{_UNDER})\s*{_MONEY}{_NOT_TIME}", re.I)
+# "make max total as 1000", "change budget to 1k", "raise the limit from 300 to 500". Looser
+# than _BUDGET, so only amounts of at least MIN_SET_BUDGET count ("maximum of 12 pieces").
+_BUDGET_SET = re.compile(
+    rf"\b(?:{_UNDER}|limit)(?:\s+(?:total|price|cost|amount|budget|limit|spend|bill))?"
+    rf"(?:\s+from\s+{_MONEY})?(?:\s*(?:\b(?:as|to|is|of|at)\b|=|:))?\s*{_MONEY}{_NOT_TIME}",
     re.I,
 )
+MIN_SET_BUDGET = 100
 # "₹500 budget", "1k max", "800/- max": an amount marked as money, then budget/max.
 _BUDGET_SUFFIX = re.compile(
     rf"(?:(?:₹|rs\.?\s*)({_AMOUNT})|({_K_AMOUNT})|({_AMOUNT})\s*(?:/-|rs\b\.?|rupees))"
@@ -230,6 +237,9 @@ def extract_constraints(text: str) -> SessionConstraints:
     max_total: int | None = None  # two amounts in one message: the lower one
     for m in _BUDGET.finditer(text):
         max_total = _min(max_total, _rupees(m.group(1)))
+    for m in _BUDGET_SET.finditer(text):
+        if (amount := _rupees(m.group(2))) >= MIN_SET_BUDGET:
+            max_total = _min(max_total, amount)
     for m in _BUDGET_SUFFIX.finditer(text):
         max_total = _min(max_total, _rupees(m.group(1) or m.group(2) or m.group(3)))
 

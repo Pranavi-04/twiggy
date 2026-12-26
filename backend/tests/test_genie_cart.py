@@ -321,3 +321,29 @@ async def test_add_to_cart_at_the_second_confirmation(
     assert done(kept)["outcome"] == "carted"
     assert await cart_of(client, u) == {KADAI: 10}
     assert await orders_of(seeded, u) == []
+
+
+async def test_something_nice_with_a_cart_still_gets_one_question(
+    client: AsyncClient, seeded: AsyncEngine
+) -> None:
+    """Regression (a live chat): with a dish left in the cart, "something nice" was taken for an
+    edit and the model answered with a list of dishes."""
+    u = await pune_user(client)
+    await put(client, u, CHOLE)
+    llm = ScriptedLLM([])
+    for i, vague in enumerate(("i want something nice", "something nice", "I'm hungry")):
+        events = await run(Genie(llm, InMemorySaver()), u, f"t{i}", vague)
+        assert text_of(events) == "Any cuisine or dish in mind?"
+        assert done(events)["outcome"] == "asked_question"
+    assert llm.calls == [] and await cart_of(client, u) == {CHOLE: 1}
+    # The same right after "add to cart", in one chat.
+    genie = Genie(llm, InMemorySaver())
+    llm.steps = [tool("add_to_cart", dish_id=CHOLE, mode="set", quantity=1), tool("preview_order")]
+    assert done(await run(genie, u, "c", "add chole bhature to my cart"))["outcome"] == "carted"
+    assert text_of(await run(genie, u, "c", "i want something nice")) == (
+        "Any cuisine or dish in mind?"
+    )
+    # An edit of the cart still goes to the model.
+    llm.steps = [tool("add_to_cart", dish_id=CHOLE, mode="set", quantity=2), tool("preview_order")]
+    edited = await run(Genie(llm, InMemorySaver()), u, "t9", "make it two")
+    assert named(edited, "confirmation_required")[0]["items"][0]["quantity"] == 2

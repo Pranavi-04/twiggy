@@ -541,8 +541,9 @@ async def test_a_looping_model_is_stopped_with_the_real_reason(
         tool("preview_order", max_total=500),
         *[tool("add_to_cart", dish_id=KADAI, quantity=1, replace_cart=True) for _ in range(5)],
     ]
-    # "...too" adds to the open order, so the ₹500 limit stays in force for this turn.
-    events = await run(genie, u, "t", "add kadai paneer from masala kitchen too")
+    # The limit is stated in this message, so the model first gets to look for a way to meet it
+    # (an edit that passes an earlier limit is asked about at once: test_genie_over_limit.py).
+    events = await run(genie, u, "t", "add kadai paneer from masala kitchen too, under 500")
 
     calls = named(events, "tool_call")
     assert [c["name"] for c in calls] == [
@@ -564,11 +565,11 @@ async def test_a_looping_model_is_stopped_with_the_real_reason(
     assert await cart_of(client, u) == {CHOLE: 1, KADAI: 1}
     cart = (await client.get("/api/cart", headers=u.headers)).json()
     assert text_of(events) == (
-        "I couldn't finish: your cart has 1 × Chole Bhature (Special) + 1 × Kadai Paneer "
+        "Your order is 1 × Chole Bhature (Special) + 1 × Kadai Paneer "
         f"(Special) = {cart['total_display']}, above your limit of ₹500. "
-        "Remove a dish, or tell me a higher limit."
+        "Go ahead anyway, or tell me what to change?"
     )
-    assert done(events)["outcome"] == "replied"
+    assert done(events)["outcome"] == "asked_question"
 
 
 async def test_the_same_error_twice_stops_the_turn(
