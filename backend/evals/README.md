@@ -4,7 +4,7 @@ The 40 sample intents and 10 scripted multi-turn scenarios, run end to end again
 Twiggy server. Two clients are measured the same way:
 
 - **genie**: our agent, through `POST /api/genie/chat` (SSE).
-- **mcp**: a plain MCP client agent with all eight tools, `place_order` included. Its only
+- **mcp**: a plain MCP client agent with every tool the server lists, `place_order` included. Its only
   guidance is the server's MCP `instructions` after the preamble "You are a helpful assistant
   that can order food using these tools on behalf of the user." It uses the same model as Genie
   (via LiteLLM, temperature 0), with up to 12 tool rounds per turn.

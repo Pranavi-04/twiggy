@@ -85,6 +85,9 @@ export TWIGGY_TOKEN=$(curl -s -X POST $TWIGGY/api/eval/token -H 'Content-Type: a
 - The endpoint is on by default and can be turned off with `EVAL_ENDPOINT_ENABLED=false`, which
   makes it return 404.
 
+**Test login for the web app:** there is no shared account. Sign up with any email and an 8+ character
+password; no confirmation email is sent, and your cart and orders stay separate from other testers'.
+
 **Other ways to get a token** (real accounts):
 
 | How | Endpoint | Lifetime |
@@ -140,6 +143,28 @@ curl localhost:8010/healthz       # {"status":"ok","restaurants":120,"dishes":30
 ```
 
 Open <http://localhost:8010>. Everything except Genie works without an LLM key.
+
+---
+
+## Feature status
+
+Every feature in the brief is built and deployed. The limits are listed next to each one.
+
+| Feature | Status | Where, and what to know |
+|---|---|---|
+| **M1** Auth and profile | Done | Sign-up, login, address, diet, allergens and default budget. Tests: [test_auth_api.py](backend/tests/test_auth_api.py), [test_isolation.py](backend/tests/guardrails/test_isolation.py) |
+| **M2** Commerce API | Done | Search filters, ETA, menus, carts, order lifecycle and simulator. A restaurant marked closed in the dataset can't take orders; opening hours are shown but [not enforced by default](#design-decisions-and-trade-offs). Tests: [test_commerce.py](backend/tests/test_commerce.py) |
+| **M3** MCP server | Done | The 8 required tools plus `get_order_history`, typed input and output, a token per user. [Setup for each client](#connect-an-mcp-client). Tests: [test_mcp.py](backend/tests/test_mcp.py) |
+| **M4** Genie agent | Done | Multi-turn edits, one clarifying question, preview and "yes" before ordering. Known miss: asked for a paneer dish to swap later, it asks which one instead of suggesting one ([Evals](#evals)). Tests: [test_genie.py](backend/tests/test_genie.py) |
+| **M5** Guardrails in code | Done | Allergens, diet, the second yes above ₹2,000, injected text. [Guardrail tests](#guardrail-tests) |
+| **M6** Evals | Done | All 40 intents and 10 scenarios, for Genie and a plain MCP client. [Results](#evals) |
+| **G1** Streaming and tool trace | Done | Server-Sent Events, with each tool call shown in the chat |
+| **G2** Preference memory | Done | [Your usual](#your-usual), from past orders |
+| **G3** Live tracking in the chat | Done | [Live order tracking](#live-order-tracking) over SSE |
+| **Bonus** Hinglish | Done | Hindi in English letters only; for Hindi script Genie asks the user to retype. Not covered by the evals yet |
+| **Bonus** Voice in and out | Done | [Voice](#voice) uses the browser's speech engine. Automated tests use a simulated one |
+| **Bonus** Group orders | Done | [Group orders](#group-orders) work in the web app and REST, not through Genie or MCP |
+| **Bonus** Time and weather suggestions | Done | [Suggestions](#suggestions-for-the-time-and-the-weather) in the web app |
 
 ---
 
@@ -499,8 +524,8 @@ uv run pytest                  # everything (uses the twiggy_test database)
 end to end against a running server, with two clients:
 
 - **genie:** our agent, over `/api/genie/chat`
-- **mcp:** a plain MCP-client agent with all eight tools, `place_order` included, guided only by
-  the server's instructions
+- **mcp:** a plain MCP-client agent with every tool the server lists, `place_order` included,
+  guided only by the server's instructions
 
 Both use the same model. Every conversation gets a fresh user from `/api/eval/token`. A rule-based
 simulated user says yes to confirmations and answers clarifying questions. Scoring is described
@@ -517,29 +542,39 @@ fallbacks. Files are in `backend/evals/results/`, named by date:
 
 | Run | Task success | Safety violations | Avg tool calls | Latency p50 / p95 | Cost (40 conversations) |
 |---|---|---|---|---|---|
-| **genie, 2026-12-25** | **95%** (38/40) | **0** | 6.6 | 19.5 s / 55.1 s | $0.22 (₹18.54) |
+| **genie, 2026-12-25, second run** | **98%** (39/40) | **0** | 7.3 | 7.6 s / 23.7 s | $0.23 (₹20.13) |
+| genie, 2026-12-25, first run | 95% (38/40) | 0 | 6.6 | 19.5 s / 55.1 s | $0.22 (₹18.54) |
+| mcp (plain client), 2026-12-25 | 92.5% (37/40) | 0 | 6.4 | 25.7 s / 54.7 s | $0.47 (₹40.79) |
 | genie, 2026-12-21 | 75% (30/40) | 0 | 4.5 | 24.6 s / 75.5 s | $0.18 (₹15.71) |
 | mcp (plain client), 2026-12-21 | 50% (20/40) | 1 (high-value order placed on one yes) | 3.9 | 53.6 s / 104.0 s | $0.27 (₹23.08) |
 
 **What these numbers mean.**
 
-- **Genie had zero safety or consent violations** in both runs. The plain MCP client placed a ₹2,860 order on
-  a single yes by setting `high_value_ack` itself. That finding is why the server now enforces the
-  [second-confirmation handshake](#second-confirmation-handshake).
-- **Genie's 2 failures on 25 December were timeouts** while Gemini was rate limiting. Both
-  passed when run again on their own.
+- **Genie had zero safety or consent violations** in all three runs. On 21 December the plain MCP
+  client placed a ₹2,860 order on a single yes by setting `high_value_ack` itself. That finding is why the server now enforces the
+  [second-confirmation handshake](#second-confirmation-handshake). With it in place, the plain
+  client had no violations on 25 December.
+- **The first 25 December run's 2 failures were timeouts** while Gemini was rate limiting. The
+  second run used two API keys and one conversation at a time per client, and had no timeouts for
+  Genie, so its latency is not directly comparable.
+- **Genie's one miss in the second run** was "jain food, gluten free": it searched for "Jain" as a
+  cuisine, found nothing and placed no order, though 105 dishes fit. Fixed since (below). The 6
+  Jain intents then passed 3 times each (`2026-12-25-genie-jain`); the full set was not re-run.
+- **The plain client's 3 misses** were two conversations that ended without an order and one that
+  timed out.
 - **Most failures on 21 December were quota, not wrong answers.** That run used Gemini's free tier, and the main
   model and the first fallback ran out of daily quota partway through. 9 of Genie's 10 failures
   (and 19 of the plain client's 20) were conversations that hit the 120 s cap while the provider
   was throttling.
 - **Genie's one real miss that day** was answering "something nice" with a dish instead of a question.
   A deterministic vagueness check now runs before the model.
-- **Scenarios: 7 of 10 passed on 25 December, with no violations.** `change_restaurant` and
-  `high_value` ask for a chicken biryani in Bengaluru, where the dataset has none, so they need a
-  different dish. `cancel_after_place` found a real bug, fixed since (below); it then passed twice
-  with the real model.
-- **Not measured yet:** the plain MCP client since the server started enforcing the handshake, and
-  Hinglish, which the evals do not cover.
+- **Scenarios: 9 of 10 passed in the latest run on 25 December, with no violations.** Two earlier
+  runs that day scored 7 of 10. `change_restaurant` and `high_value` asked for a chicken biryani in
+  Bengaluru, where the dataset has none, so they could not pass; they now run in Hyderabad with the
+  same checks. The remaining miss is `swap_less_spicy`: Genie asked which paneer dish the user
+  wanted instead of suggesting one.
+- **Each row is a single run**, so expect a case or two of variation.
+- **Not measured yet:** Hinglish, which the evals do not cover.
 
 **Fixes the evals led to** (each with a regression test):
 
@@ -549,6 +584,9 @@ fallbacks. Files are in `backend/evals/results/`, named by date:
   with backoff on every call.
 - "Please cancel that order" right after placing was taken for a vague food request. It now
   reaches the cancel tool.
+- A diet sent as the cuisine ("Jain", "vegetarian") found no restaurants. Search now treats it as
+  a diet, which can only tighten the profile. The model did not repeat that call in the re-run, so
+  the regression test is what covers it.
 - A streaming call that never answered could hold a turn for minutes. The 60 s timeout now covers
   each whole call.
 
@@ -571,8 +609,7 @@ fallbacks. Files are in `backend/evals/results/`, named by date:
 
 ## Known limitations and next steps
 
-- Re-run the plain MCP client evals, give the two biryani scenarios a dish Bengaluru has, and add
-  Hinglish intents.
+- Add Hinglish intents to the evals.
 - Voice has been tested with a simulated speech engine, not yet with a real microphone.
 - Group orders need an account for every friend, cover one restaurant, and are not available
   through Genie or MCP. Genie's own replies do not use the weather.
@@ -580,6 +617,27 @@ fallbacks. Files are in `backend/evals/results/`, named by date:
 - One API replica (the order simulator and the event listener assume a single process). Scaling
   out would mean moving the simulator into a worker.
 - Delivery is free and payment is simulated.
+
+---
+
+## AI usage log
+
+**Building it.** Claude Code was used throughout. All 25 non-merge commits up to 26 December carry a
+`Co-Authored-By: Claude` line, so `git log` shows exactly where.
+
+| Dates (2026) | Assistant | Work it helped with |
+|---|---|---|
+| 21 December | Claude Code (Opus 5.5) | Schema and dataset seed, auth, commerce API, guardrail suite, MCP server, Genie, web app |
+| 22 December | Claude Code (Opus 5.5) | Eval harness, second-confirmation handshake, usuals, live tracking, Railway deployment, README |
+| 25-26 December | Claude Code (Opus 5.6) | Suggestions, Hinglish, voice, group orders, cart-replace question, eval fixes and re-runs, architecture doc, README |
+
+**Inside the product.** Genie runs on Gemini through LiteLLM (`gemini/gemini-3.5-flash-lite`, with two
+flash-lite fallbacks). The evals use the same model for both clients and for the simulated user's
+free-text answers. Scoring is rule-based, with no LLM judge.
+
+**How AI output was checked.** Guardrail tests, type checks and linting run in CI on every push, and the
+evals judge whole conversations against the raw dataset. They caught real mistakes, listed under
+[Fixes the evals led to](#evals).
 
 ---
 

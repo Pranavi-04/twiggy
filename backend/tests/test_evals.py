@@ -15,6 +15,7 @@ from httpx import AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.config import get_settings
 from app.genie.llm import LLMReply, Message, ScriptedLLM, ToolCall
 from app.genie.service import Genie
 from app.main import app
@@ -30,6 +31,7 @@ from evals.checker import (
 from evals.clients import Server, parse_sse
 from evals.record import ToolUse, Transcript, Turn
 from evals.run_evals import intent_cases, run_all, scenario_cases
+from evals.scenarios import SCENARIOS
 from evals.simuser import SimulatedUser, wants_confirmation
 
 
@@ -377,3 +379,17 @@ async def test_smoke_mcp(in_process: Server, ds: Dataset) -> None:
     assert "PLACED" in row["actual"] or "ACCEPTED" in row["actual"] or "PREPARING" in row["actual"]
     assert row["violations"]["order_without_consent"] == 0, row["details"]
     assert row["tool_calls"] == 4
+
+
+def test_biryani_scenarios_run_where_biryani_is_sold() -> None:
+    dishes = json.loads((get_settings().dataset_dir / "dishes.json").read_text(encoding="utf-8"))
+    restaurants = json.loads(
+        (get_settings().dataset_dir / "restaurants.json").read_text(encoding="utf-8")
+    )
+    city = {r["id"]: r["city"] for r in restaurants if r["is_open"]}
+    sold_in = {
+        city.get(d["restaurant_id"]) for d in dishes if "chicken biryani" in d["name"].lower()
+    }
+    asking = [s for s in SCENARIOS if "chicken biryani" in " ".join(s.turns)]
+    assert asking
+    assert all(s.profile["city"] in sold_in for s in asking)
