@@ -137,8 +137,14 @@ async def place_order(body: PlaceIn, ctx: Ctx, session: Session) -> OrderOut:
 
 
 @router.get("/orders", tags=["orders"])
-async def list_orders(ctx: Ctx, session: Session) -> list[OrderOut]:
-    return await orders.list_orders(session, ctx)
+async def list_orders(
+    ctx: Ctx,
+    session: Session,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    offset: Annotated[int, Query(ge=0, le=100_000)] = 0,
+) -> list[OrderOut]:
+    """The user's own orders, newest first."""
+    return await orders.list_orders(session, ctx, limit, offset)
 
 
 @router.get("/orders/latest", tags=["orders"])

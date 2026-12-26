@@ -3,6 +3,7 @@ import { get, post, setUnauthorizedHandler, tokenStore } from "./api";
 import { CartPanel } from "./components/CartPanel";
 import { Chat } from "./components/Chat";
 import { GroupPage } from "./components/GroupPage";
+import { OrdersDrawer } from "./components/OrdersDrawer";
 import { ProfileDrawer } from "./components/ProfileDrawer";
 import { AuthScreen } from "./components/AuthScreen";
 import { Button, Chip, allergenLabel } from "./components/ui";
@@ -27,6 +28,8 @@ function useGroupLink(): string | null {
 function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile: (p: Profile) => void; onLogout: () => void }) {
   const [cart, setCart] = useState<Cart | null>(null);
   const [showProfile, setShowProfile] = useState(false);
+  const [showOrders, setShowOrders] = useState(false);
+  const closeOrders = useCallback(() => setShowOrders(false), []);
   const [input, setInput] = useState("");
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const genie = useGenie(setCart);
@@ -75,6 +78,9 @@ function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile
         >
           New chat
         </Button>
+        <Button variant="secondary" onClick={() => setShowOrders(true)} data-testid="my-orders">
+          My orders
+        </Button>
         <Button variant="secondary" onClick={() => setShowProfile(true)}>
           Profile
         </Button>
@@ -103,13 +109,14 @@ function Shell({ profile, setProfile, onLogout }: { profile: Profile; setProfile
             onConfirm={confirm}
             onAddToCart={addToCart}
             onChange={change}
-            onCartRestored={(c) => {
+            onCartChanged={(c) => {
               setCart(c);
               genie.dismissConfirmation(); // its confirmation id was for the old cart
             }}
           />
         </div>
       </main>
+      {showOrders && <OrdersDrawer onClose={closeOrders} />}
       {showProfile && (
         <ProfileDrawer
           profile={profile}

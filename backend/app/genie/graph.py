@@ -51,6 +51,7 @@ from app.genie.llm import LLM, Message
 from app.genie.mcp_tools import LLM_TOOLS, ToolResult, for_llm, inject
 from app.genie.vague import (
     about_placed_order,
+    asks_for_food,
     asks_to_cart,
     is_cart_only,
     is_vague,
@@ -784,7 +785,9 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
             if items:
                 turn["kept"] = _lines_text(items)
         update["turn"] = turn
-    if not (prev is None or prev in _FRESH):
+    # After "add to cart" the order stays open for edits, but "something nice" is a new wish.
+    fresh_wish = prev == "carted" and asks_for_food(text)
+    if not (prev is None or prev in _FRESH or fresh_wish):
         return Command(goto="agent", update=update)
     usual_asked = wants_usual(text)
     if not usual_asked:
@@ -793,8 +796,19 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
         if items is None:
             cart = await _traced_call(ctx.gateway, "view_cart", {})
             items = list(cart.body.get("items") or []) if cart.ok else []
-        if items:  # "make it two" with a cart is an edit
-            return Command(goto="agent", update=update)
+        if items:
+            if not asks_for_food(text):  # "make it two" with a cart is an edit
+                return Command(goto="agent", update=update)
+            # Past orders are not offered here: repeating one would empty the user's cart.
+            return Command(
+                goto=END,
+                update={
+                    **update,
+                    "messages": [_say(ASK_FOOD)],
+                    "clarifications_asked": state.get("clarifications_asked", 0) + 1,
+                    "outcome": "asked_question",
+                },
+            )
 
     # Past orders to repeat: the user's top usuals (most ordered, then most recent) that can
     # be ordered now and are safe for the profile and for the diet / allergens stated in chat.

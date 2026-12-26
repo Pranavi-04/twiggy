@@ -75,6 +75,10 @@ test("a friend joins from the link, adds a dish, and the host orders", async ({ 
   await host.getByTestId("confirm-button").click();
   await expect(host.getByTestId("group-order-status")).toContainText("Ordered", { timeout: 10_000 });
   await expect(friend.getByTestId("group-order-status")).toContainText("Ordered", { timeout: 10_000 });
+
+  // Back in the app, the dish the host ordered is no longer in the cart.
+  await host.goto("/");
+  await expect(host.getByTestId("cart-panel")).toContainText("Empty", { timeout: 10_000 });
 });
 
 test("above ₹2,000 the host must confirm twice", async ({ browser }) => {

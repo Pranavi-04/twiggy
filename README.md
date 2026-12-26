@@ -447,6 +447,16 @@ REST: `POST /api/groups`, then under `/api/groups/{code}`: `GET`, `POST /join`, 
 the previewed order with `POST /api/orders`. Browser test (no LLM key needed):
 `npx playwright test e2e/group.spec.ts`.
 
+### Clear cart
+
+**Clear cart** empties the cart in one tap (`DELETE /api/cart`). The cart is kept, so **↺ Restore
+previous cart** undoes it.
+
+### My orders
+
+The **My orders** button lists every order the user has placed, in the chat, as a group host or
+through an MCP client, newest first, with dishes, date and status. REST: `GET /api/orders?limit=20&offset=0`.
+
 ### Live order tracking
 
 `GET /api/orders/{id}/events` is a Server-Sent Events stream. Only the order's owner can read it;

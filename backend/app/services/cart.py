@@ -112,12 +112,36 @@ def bump(cart: Cart) -> None:
 
 
 async def clear(session: AsyncSession, ctx: UserContext) -> CartOut:
+    """Empty the cart. It is kept as the recent cart, so "Restore previous cart" undoes this."""
     cart = await lock_cart(session, ctx)
+    lines = await cart_lines(session, cart)
+    if cart.restaurant_id and lines:
+        await _save_replaced(session, ctx, cart.restaurant_id, lines)
     await session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
     cart.restaurant_id = None
     bump(cart)
     await session.flush()
     return await cart_out(session, ctx, cart)
+
+
+async def take_out(session: AsyncSession, ctx: UserContext, dishes: dict[str, int]) -> None:
+    """Take these quantities out of the cart (dishes just ordered another way, e.g. in a group
+    order started from this cart). Anything else in it stays."""
+    cart = await lock_cart(session, ctx)
+    lines = await cart_lines(session, cart)
+    left = len(lines)
+    for item, dish in lines:
+        if not (ordered := dishes.get(dish.id)):
+            continue
+        if item.quantity > ordered:
+            item.quantity -= ordered
+        else:
+            await session.delete(item)
+            left -= 1
+    if left == 0:
+        cart.restaurant_id = None
+    bump(cart)
+    await session.flush()
 
 
 REPLACE_CHALLENGE_CODE = "CART_RESTAURANT_MISMATCH"

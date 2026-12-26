@@ -283,8 +283,8 @@ host confirms. The code is in [services/groups.py](backend/app/services/groups.p
   friend's chicken, and nobody's allergy is judged by someone else's profile.
 - **Same confirmation id, same handshakes.** A group preview is an ordinary `order_previews` row
   tied to the group's version. `orders.place` loads the group's dishes instead of the cart's;
-  expiry, single use, price checks and the second yes are the same code. The host's own cart is
-  not touched.
+  expiry, single use, price checks and the second yes are the same code. The host's own
+  dishes leave their cart once ordered; anything else in it stays.
 - **No surprises between review and yes.** Reviewing locks the group, so nobody can slip in a
   dish. Reopening bumps the version, so the old id answers `CART_CHANGED`.
 - **Privacy.** The link alone shows the host's name, the restaurant and the status. Members see

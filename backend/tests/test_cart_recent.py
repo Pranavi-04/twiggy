@@ -151,3 +151,14 @@ async def test_todays_profile_wins_over_the_recent_cart(
     out = (await restore(client, h, rec["key"])).json()
     assert ids(out["cart"]) == {plain.id: 1}
     assert [s["dish_id"] for s in out["skipped"]] == [dairy.id]
+
+
+async def test_a_cleared_cart_can_be_restored(client: AsyncClient, seeded: AsyncEngine) -> None:
+    a, _ = await rows(seeded, TWO_RESTAURANTS)
+    h = await user(client)
+    assert (await add(client, h, a.id, quantity=2)).status_code == 200
+    cleared = await client.delete("/api/cart", headers=h)
+    assert cleared.status_code == 200 and cleared.json()["items"] == []
+    await client.delete("/api/cart", headers=h)  # clearing an empty cart loses nothing
+    rec = await recent(client, h)
+    assert ids((await restore(client, h, rec["key"])).json()["cart"]) == {a.id: 2}

@@ -473,3 +473,22 @@ async def test_cancel_only_before_preparing(client: AsyncClient, seeded: AsyncEn
         "status"
     ] == "CANCELLED"
     assert len((await client.get("/api/orders", headers=h2)).json()) == 1
+
+
+async def test_my_orders_are_paged_newest_first(client: AsyncClient, seeded: AsyncEngine) -> None:
+    h, other = await user(client), await user(client)
+    dish = await plain_dish(seeded)
+    ids = []
+    for _ in range(3):
+        await add(client, h, dish.id)
+        r = await place(client, h, (await preview(client, h)).json()["confirmation_id"])
+        ids.append(r.json()["order_id"])
+
+    async def page(headers: dict[str, str], **params: int) -> list[str]:
+        r = await client.get("/api/orders", headers=headers, params=params)
+        return [o["order_id"] for o in r.json()]
+
+    assert await page(h, limit=2) == [ids[2], ids[1]]
+    assert await page(h, limit=2, offset=2) == [ids[0]]
+    assert await page(other) == [], "another user's orders are never listed"
+    assert (await client.get("/api/orders", headers=h, params={"limit": 0})).status_code == 422

@@ -185,6 +185,21 @@ _POINTS_BACK = frozenset(
 )
 
 
+# "something nice", "anything good?", "I'm hungry", "surprise me": asks for food, not for a change
+# to the cart ("make it two", "one more", "something else").
+_OPEN_REQUEST = re.compile(
+    r"\b(?:some|any)thing\b(?!\s+else)|\bhungry\b|\bsurprise me\b|\b(?:suggest|recommend)\b", re.I
+)
+
+
+def asks_for_food(text: str) -> bool:
+    """True when the message asks Genie to find food, whatever is already in the cart."""
+    if starts_new_order(text):
+        return True
+    text = normalize(text)
+    return bool(_OPEN_REQUEST.search(text)) and not (wants_to_add(text) or edits_cart(text))
+
+
 def starts_new_order(text: str) -> bool:
     """True when the message asks for a new order rather than editing the pending one."""
     text = normalize(text)

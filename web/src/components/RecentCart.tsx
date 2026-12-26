@@ -21,7 +21,7 @@ function ago(iso: string): string {
 }
 
 function title(r: RecentCart): string {
-  if (r.source === "replaced_cart") return `Cart you replaced · ${ago(r.at)}`;
+  if (r.source === "replaced_cart") return `Previous cart · ${ago(r.at)}`;
   const status = r.order_status ? STATUS[r.order_status] ?? r.order_status.toLowerCase() : "";
   return `Last order${status ? ` (${status})` : ""} · ${ago(r.at)}`;
 }

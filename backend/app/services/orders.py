@@ -459,6 +459,8 @@ async def place(session: AsyncSession, ctx: UserContext, body: PlaceIn) -> Order
         assert group is not None
         group.status = "ORDERED"
         group.version += 1
+        own = {p.dish.id: p.item.quantity for p in parts if p.member.user_id == ctx.user_id}
+        await carts.take_out(session, ctx, own)
     await notify(session, order)
     await session.flush()
     return await order_out(session, order, r)
@@ -538,12 +540,15 @@ async def track(session: AsyncSession, ctx: UserContext, order_id: str | None) -
     return await order_out(session, await _own_order(session, ctx, order_id))
 
 
-async def list_orders(session: AsyncSession, ctx: UserContext, limit: int = 20) -> list[OrderOut]:
+async def list_orders(
+    session: AsyncSession, ctx: UserContext, limit: int = 20, offset: int = 0
+) -> list[OrderOut]:
     rows = await session.scalars(
         select(Order)
         .where(Order.user_id == ctx.user_id)
-        .order_by(Order.placed_at.desc())
+        .order_by(Order.placed_at.desc(), Order.id)
         .limit(limit)
+        .offset(offset)
     )
     return [await order_out(session, o) for o in rows.all()]
 
