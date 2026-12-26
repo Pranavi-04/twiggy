@@ -9,6 +9,8 @@
             a vague first message or "the usual" -> one question (offering up to 3 past orders
             to repeat) -> END
             a bare "change" to a preview -> one question (what to change?) -> END
+            "I'd like <dish> from <restaurant>", both exact (a tapped suggestion) -> added and
+            previewed without the model -> present_preview
             a pick of an offered past order ("2", "second", its restaurant) -> add_repeat
             -> present_preview
             "yes" to "replace your cart?" -> replace_cart -> present_preview
@@ -56,6 +58,7 @@ from app.genie.vague import (
     is_cart_only,
     is_vague,
     is_vague_edit,
+    named_dish,
     pick_option,
     starts_new_order,
     wants_usual,
@@ -286,6 +289,8 @@ Rules:
   after preview_order, Twiggy shows the user the suggestion with three choices: Confirm (order
   it), Add to cart (keep it without ordering) and Change. A suggestion stays in the cart only
   if the user picks Confirm or Add to cart.
+- search_restaurants lists at most 5 dishes per restaurant. Never say a restaurant does not have
+  a dish unless get_menu shows that.
 - When the user asks to check out or to order their cart, call preview_order.
 - To cancel a placed order, call cancel_order with its id from this chat (or from track_order
   for the latest order) and say what the tool answered. For its status, call track_order.
@@ -707,6 +712,65 @@ def _emit_repeat_options(options: list[dict[str, Any]]) -> None:
     )
 
 
+async def _order_named_dish(
+    state: GenieState, runtime: Runtime[GenieContext], update: dict[str, Any]
+) -> Command[Any] | None:
+    """A message naming one exact dish and restaurant (a tapped suggestion) needs no model: find
+    it on the menu, add it and preview it, through the same guarded tools and with the chat's
+    constraints. None when it is not such a message, or the dish is not there or not safe."""
+    names = named_dish(_last_user(state))
+    if not names:
+        return None
+    gateway = runtime.context.gateway
+    constraints = SessionConstraints.from_dict(state.get("constraints"))
+    dish_name, place = (n.casefold() for n in names)
+
+    async def call(name: str, args: dict[str, Any]) -> ToolResult:
+        return await _traced_call(gateway, name, inject(name, args, constraints))
+
+    found = await call("search_restaurants", {"query": " ".join(names)})
+    hits = found.body.get("results", []) if found.ok else []
+    rid = next(
+        (h["restaurant"]["id"] for h in hits if h["restaurant"]["name"].casefold() == place), None
+    )
+    if rid is None:
+        return None
+    menu = await call("get_menu", {"restaurant_id": rid})
+    same = [
+        d
+        for d in (menu.body.get("dishes", []) if menu.ok else [])
+        if d["name"].casefold() == dish_name and d.get("is_available")
+    ]
+    if not same:
+        return None
+    # Some menus list a name twice: the one suggestions show is the best rated, then cheapest.
+    best = min(same, key=lambda d: (-d["rating"], d["price"], d["id"]))
+    args = {"dish_id": best["id"], "quantity": 1}
+    added = await call("add_to_cart", args)
+    if not added.ok:
+        if added.error_code == "CART_RESTAURANT_MISMATCH":
+            details = (added.body.get("error") or {}).get("details") or {}
+            ask = _ask_replace({"args": args, "details": details})
+            return Command(goto=END, update={**update, **ask})
+        return None
+    preview = await call("preview_order", {})
+    if preview.ok:
+        return Command(
+            goto="present_preview",
+            update={
+                **update,
+                "pending_preview": preview.body,
+                "high_value_confirmed": False,
+                "order_open": True,
+            },
+        )
+    # E.g. another dish in the cart breaks a rule: the model explains, and cannot add it twice.
+    kept = update.get("kept") or state.get("kept") or {}
+    await save_suggested(runtime, suggestion_of(added.body.get("items") or [], kept))
+    turn = {**(update.get("turn") or state.get("turn") or {}), "added": [best["id"]]}
+    return Command(goto="agent", update={**update, "turn": turn, "order_open": True})
+
+
 async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Command[Any]:
     """Before the model: read the pick of an offered past order, or ask one question about a
     vague request."""
@@ -785,6 +849,8 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
             if items:
                 turn["kept"] = _lines_text(items)
         update["turn"] = turn
+        if named := await _order_named_dish(state, runtime, update):
+            return named
     # After "add to cart" the order stays open for edits, but "something nice" is a new wish.
     fresh_wish = prev == "carted" and asks_for_food(text)
     if not (prev is None or prev in _FRESH or fresh_wish):
@@ -1427,7 +1493,7 @@ def build_graph(checkpointer: Any, store: Any = None) -> Any:
     g.add_node(
         "triage",
         node_triage,
-        destinations=("agent", "add_repeat", "replace_cart", "raise_limit", END),
+        destinations=("agent", "add_repeat", "replace_cart", "raise_limit", "present_preview", END),
     )
     g.add_node("raise_limit", node_raise_limit, destinations=("present_preview", END))
     g.add_node("add_repeat", node_add_repeat, destinations=("present_preview", END))

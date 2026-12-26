@@ -118,8 +118,11 @@ class LiteLLMClient:
         routes = [(m, i, k) for m in self.models for i, k in enumerate(self._api_keys(m), 1)]
         ready = [r for r in routes if self.cooling_until.get(r[:2], 0.0) <= now]
         stalled: set[str] = set()
-        for model, key_no, key in ready or routes:  # all cooling down: try them anyway
-            if model in stalled:
+        queue = list(ready or routes)  # all cooling down: try them anyway
+        second_chance = False
+        while queue:
+            model, key_no, key = queue.pop(0)
+            if model in stalled and not second_chance:
                 continue
             for attempt in range(self.settings.genie_llm_retries + 1):
                 emitted = False
@@ -146,6 +149,11 @@ class LiteLLMClient:
                         # go to the next one, and skip this one for the rest of the turn. The
                         # model is slow, not the key, so the other key would not help.
                         stalled.add(model)
+                        if not second_chance and all(m in stalled for m, _, _ in queue):
+                            # Nothing else is left (the others are out of quota): a stall is
+                            # often a one-off, so try this model once more before giving up.
+                            second_chance = True
+                            queue = [(model, key_no, key)]
                         for i in range(1, len(self._api_keys(model)) + 1):
                             until = max(
                                 self.cooling_until.get((model, i), 0.0), _now() + STALL_COOLDOWN_S
