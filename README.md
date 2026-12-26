@@ -85,6 +85,9 @@ export TWIGGY_TOKEN=$(curl -s -X POST $TWIGGY/api/eval/token -H 'Content-Type: a
 - The endpoint is on by default and can be turned off with `EVAL_ENDPOINT_ENABLED=false`, which
   makes it return 404.
 
+**Test login for the web app:** there is no shared account. Sign up with any email and an 8+ character
+password; no confirmation email is sent, and your cart and orders stay separate from other testers'.
+
 **Other ways to get a token** (real accounts):
 
 | How | Endpoint | Lifetime |
@@ -140,6 +143,28 @@ curl localhost:8010/healthz       # {"status":"ok","restaurants":120,"dishes":30
 ```
 
 Open <http://localhost:8010>. Everything except Genie works without an LLM key.
+
+---
+
+## Feature status
+
+Every feature in the brief is built and deployed. The limits are listed next to each one.
+
+| Feature | Status | Where, and what to know |
+|---|---|---|
+| **M1** Auth and profile | Done | Sign-up, login, address, diet, allergens and default budget. Tests: [test_auth_api.py](backend/tests/test_auth_api.py), [test_isolation.py](backend/tests/guardrails/test_isolation.py) |
+| **M2** Commerce API | Done | Search filters, ETA, menus, carts, order lifecycle and simulator. A restaurant marked closed in the dataset can't take orders; opening hours are shown but [not enforced by default](#design-decisions-and-trade-offs). Tests: [test_commerce.py](backend/tests/test_commerce.py) |
+| **M3** MCP server | Done | The 8 required tools plus `get_order_history`, typed input and output, a token per user. [Setup for each client](#connect-an-mcp-client). Tests: [test_mcp.py](backend/tests/test_mcp.py) |
+| **M4** Genie agent | Done | Multi-turn edits, one clarifying question, preview and "yes" before ordering. Known miss: asked for a paneer dish to swap later, it asks which one instead of suggesting one ([Evals](#evals)). Tests: [test_genie.py](backend/tests/test_genie.py) |
+| **M5** Guardrails in code | Done | Allergens, diet, the second yes above ₹2,000, injected text. [Guardrail tests](#guardrail-tests) |
+| **M6** Evals | Done | All 40 intents and 10 scenarios, for Genie and a plain MCP client. [Results](#evals) |
+| **G1** Streaming and tool trace | Done | Server-Sent Events, with each tool call shown in the chat |
+| **G2** Preference memory | Done | [Your usual](#your-usual), from past orders |
+| **G3** Live tracking in the chat | Done | [Live order tracking](#live-order-tracking) over SSE |
+| **Bonus** Hinglish | Done | Hindi in English letters only; for Hindi script Genie asks the user to retype. Not covered by the evals yet |
+| **Bonus** Voice in and out | Done | [Voice](#voice) uses the browser's speech engine. Automated tests use a simulated one |
+| **Bonus** Group orders | Done | [Group orders](#group-orders) work in the web app and REST, not through Genie or MCP |
+| **Bonus** Time and weather suggestions | Done | [Suggestions](#suggestions-for-the-time-and-the-weather) in the web app |
 
 ---
 
@@ -499,8 +524,8 @@ uv run pytest                  # everything (uses the twiggy_test database)
 end to end against a running server, with two clients:
 
 - **genie:** our agent, over `/api/genie/chat`
-- **mcp:** a plain MCP-client agent with all eight tools, `place_order` included, guided only by
-  the server's instructions
+- **mcp:** a plain MCP-client agent with every tool the server lists, `place_order` included,
+  guided only by the server's instructions
 
 Both use the same model. Every conversation gets a fresh user from `/api/eval/token`. A rule-based
 simulated user says yes to confirmations and answers clarifying questions. Scoring is described
@@ -592,6 +617,27 @@ fallbacks. Files are in `backend/evals/results/`, named by date:
 - One API replica (the order simulator and the event listener assume a single process). Scaling
   out would mean moving the simulator into a worker.
 - Delivery is free and payment is simulated.
+
+---
+
+## AI usage log
+
+**Building it.** Claude Code was used throughout. All 25 non-merge commits up to 26 December carry a
+`Co-Authored-By: Claude` line, so `git log` shows exactly where.
+
+| Dates (2026) | Assistant | Work it helped with |
+|---|---|---|
+| 21 December | Claude Code (Opus 5.5) | Schema and dataset seed, auth, commerce API, guardrail suite, MCP server, Genie, web app |
+| 22 December | Claude Code (Opus 5.5) | Eval harness, second-confirmation handshake, usuals, live tracking, Railway deployment, README |
+| 25-26 December | Claude Code (Opus 5.6) | Suggestions, Hinglish, voice, group orders, cart-replace question, eval fixes and re-runs, architecture doc, README |
+
+**Inside the product.** Genie runs on Gemini through LiteLLM (`gemini/gemini-3.5-flash-lite`, with two
+flash-lite fallbacks). The evals use the same model for both clients and for the simulated user's
+free-text answers. Scoring is rule-based, with no LLM judge.
+
+**How AI output was checked.** Guardrail tests, type checks and linting run in CI on every push, and the
+evals judge whole conversations against the raw dataset. They caught real mistakes, listed under
+[Fixes the evals led to](#evals).
 
 ---
 
