@@ -687,7 +687,8 @@ Live Genie smoke test against the dev database (uses the real model and a few th
 [railway.json](railway.json) builds [backend/Dockerfile](backend/Dockerfile), which also builds the
 web app. Add a Postgres service and set these variables on the API service:
 `DATABASE_URL=${{Postgres.DATABASE_URL}}` (`postgres://` URLs are converted automatically),
-`PUBLIC_BASE_URL`, `TRUST_PROXY_HEADERS=true`, `LOG_FORMAT=json` and `GEMINI_API_KEY`. The
+`PUBLIC_BASE_URL`, `TRUST_PROXY_HEADERS=true`, `LOG_FORMAT=json` and `GEMINI_API_KEY`
+(optionally `GEMINI_API_KEY_SECOND`, a backup used when the first is out of quota). The
 health check is `/healthz`.
 
 ---

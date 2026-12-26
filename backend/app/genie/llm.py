@@ -90,14 +90,18 @@ class LiteLLMClient:
         self.settings = settings or get_settings()
         self.model = model or self.settings.genie_model
         self.models = [self.model, *self.settings.genie_fallback_models]
-        # A model whose quota is gone for a long while (e.g. a free tier's daily cap) is
+        # A (model, key number) whose quota is gone for a long while (e.g. a daily cap) is
         # skipped until this time instead of being retried with backoff on every call.
-        self.cooling_until: dict[str, float] = {}
+        self.cooling_until: dict[tuple[str, int], float] = {}
 
-    def _api_key(self, model: str) -> str | None:
-        if model.startswith("gemini/") and self.settings.gemini_api_key:
-            return self.settings.gemini_api_key
-        return None  # LiteLLM reads the provider's own env var
+    def _api_keys(self, model: str) -> list[str | None]:
+        """The keys to try for a model, in order."""
+        s = self.settings
+        if model.startswith("gemini/"):
+            keys = dict.fromkeys(k for k in (s.gemini_api_key, s.gemini_api_key_second) if k)
+            if keys:
+                return list(keys)
+        return [None]  # LiteLLM reads the provider's own env var
 
     def temperature(self, model: str) -> float:
         """Gemini 3 models get their own temperature (1.0); any other model the general one."""
@@ -110,8 +114,13 @@ class LiteLLMClient:
     ) -> LLMReply:
         last_error = "no model configured"
         now = _now()
-        ready = [m for m in self.models if self.cooling_until.get(m, 0.0) <= now]
-        for model in ready or self.models:  # all cooling down: try them anyway
+        # The best model on either key comes before a weaker model.
+        routes = [(m, i, k) for m in self.models for i, k in enumerate(self._api_keys(m), 1)]
+        ready = [r for r in routes if self.cooling_until.get(r[:2], 0.0) <= now]
+        stalled: set[str] = set()
+        for model, key_no, key in ready or routes:  # all cooling down: try them anyway
+            if model in stalled:
+                continue
             for attempt in range(self.settings.genie_llm_retries + 1):
                 emitted = False
 
@@ -124,26 +133,35 @@ class LiteLLMClient:
                     # LiteLLM's own timeout does not bound a streaming call that never answers
                     # (seen in the evals: 135 s with no response), so enforce it here too.
                     return await asyncio.wait_for(
-                        self._complete_once(model, messages, tools, tracked),
+                        self._complete_once(model, messages, tools, tracked, key),
                         self.settings.genie_llm_timeout_seconds,
                     )
                 except Exception as exc:  # provider boundary
-                    last_error = f"{model}: {type(exc).__name__}: {str(exc)[:200]}"
+                    last_error = f"{model} (key {key_no}): {type(exc).__name__}: {str(exc)[:200]}"
                     log.warning("Genie LLM call failed (attempt %d) %s", attempt + 1, last_error)
                     if emitted:  # the user already saw part of a reply: do not repeat it
                         raise LLMUnavailable(last_error) from exc
                     if _timed_out(exc):
                         # Waiting out the same model again would hold the user for minutes:
-                        # go to the next one, and skip this one for the rest of the turn.
-                        self.cooling_until[model] = _now() + STALL_COOLDOWN_S
+                        # go to the next one, and skip this one for the rest of the turn. The
+                        # model is slow, not the key, so the other key would not help.
+                        stalled.add(model)
+                        for i in range(1, len(self._api_keys(model)) + 1):
+                            until = max(
+                                self.cooling_until.get((model, i), 0.0), _now() + STALL_COOLDOWN_S
+                            )
+                            self.cooling_until[(model, i)] = until
                         break
                     if not _retryable(exc):
                         break  # e.g. bad key or unknown model: try the next model
                     if (wait := _long_retry_delay(exc)) is not None:
                         # Quota exhausted for minutes or hours: retrying now only adds latency.
-                        self.cooling_until[model] = _now() + min(wait, MAX_COOLDOWN_S)
+                        self.cooling_until[(model, key_no)] = _now() + min(wait, MAX_COOLDOWN_S)
                         log.warning(
-                            "Genie LLM %s out of quota; skipping it for %.0f s", model, wait
+                            "Genie LLM %s (key %d) out of quota; skipping it for %.0f s",
+                            model,
+                            key_no,
+                            wait,
                         )
                         break
                     await _sleep(0.5 * 3**attempt)
@@ -155,6 +173,7 @@ class LiteLLMClient:
         messages: list[Message],
         tools: list[dict[str, Any]] | None,
         on_token: OnToken,
+        api_key: str | None = None,
     ) -> LLMReply:
         import litellm  # heavy import, only when Genie actually talks to a model
 
@@ -166,7 +185,7 @@ class LiteLLMClient:
             stream=True,
             stream_options={"include_usage": True},
             timeout=self.settings.genie_llm_timeout_seconds,
-            api_key=self._api_key(model),
+            api_key=api_key,
             drop_params=True,  # e.g. newer Gemini models reject temperature
         )
         chunks = []
