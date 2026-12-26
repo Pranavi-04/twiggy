@@ -12,11 +12,14 @@
             a pick of an offered past order ("2", "second", its restaurant) -> add_repeat
             -> present_preview
             "yes" to "replace your cart?" -> replace_cart -> present_preview
+            "yes" to "above your limit, go ahead anyway?" -> raise_limit -> present_preview
                                       tools -> present_preview -> confirm_gate
     agent / tools: out of tool rounds, a repeated failing call, or an empty reply -> stop -> END
                    (stop explains, from the real cart and the last error, why it gave up)
                    a dish from another restaurant than the cart's -> stop asks whether to
                    replace the cart (the model never sets replace_cart itself) -> END
+                   an edit that takes the order above the limit typed in chat -> stop asks
+                   whether to go above it (the model never raises a limit itself) -> END
     agent asked to "add X to my cart" -> keep_cart after the preview (no confirmation)
     confirm_gate: yes -> (present_high_value -> high_value_gate: yes ->) place
                   "add to cart" -> keep_cart -> END (kept in the cart, nothing ordered)
@@ -31,9 +34,10 @@ model, so the user always confirms the real items and total.
 
 import json
 import logging
+import math
 import operator
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Literal, Protocol, TypedDict
 
 from langgraph.config import get_config, get_stream_writer
@@ -108,6 +112,8 @@ class GenieState(TypedDict, total=False):
     picked_repeat: dict[str, Any] | None
     # The add_to_cart Genie asked about ("replace your cart with it?"), if any.
     offered_replace: dict[str, Any] | None
+    # The total Genie asked about ("above your limit, go ahead anyway?"), in rupees, if any.
+    offered_total: int | None
     # The current request has a cart the user is building (a preview was shown, a dish was
     # added, or Genie asked about an edit). While it is open, a message edits that order;
     # otherwise it is a new request (see node_extract_constraints).
@@ -225,11 +231,30 @@ _CANCEL_THIS = re.compile(
 )
 
 
+_CONFIRM_TYPO = re.compile(r"\b(?:comfirm|confrim|cofirm|confim|conferm)(ed)?\b")
+# "its okay", "that's fine": agreement, but on its own not clear enough to place an order
+# ("it's okay" can also mean "no thanks").
+_FINE = re.compile(r"(?:it'?s|it is|that'?s|that is) (?:ok|okay|fine|alright)\b ?")
+
+
+def _plain(text: str) -> str:
+    t = re.sub(r"[^\w\s']", " ", text.lower().replace("\u2019", "'"))
+    return _CONFIRM_TYPO.sub(r"confirm\1", re.sub(r"\s+", " ", t).strip())
+
+
+def accepts_total(text: str) -> bool:
+    """Agreement to go above the limit typed in chat. Looser than a yes to an order: nothing is
+    placed, the user still gets the normal confirmation."""
+    return classify_reply(text) == "yes" or bool(_FINE.fullmatch(_plain(text)))
+
+
 def classify_reply(text: str) -> Literal["yes", "no", "other"]:
     """Strict: only a short affirmative, or a yes followed by nothing but consent words, counts
     as yes. Anything that adds or changes something is a new request."""
-    t = re.sub(r"[^\w\s']", " ", text.lower())
-    t = re.sub(r"\s+", " ", t).strip()
+    t = _plain(text)
+    if fine := _FINE.match(t):  # "its okay, confirm it" is as good as "confirm it"
+        rest = t[fine.end() :]
+        return "yes" if rest and classify_reply(rest) == "yes" else "other"
     if t in _YES:
         return "yes"
     words = t.split()
@@ -461,7 +486,9 @@ def is_new_request(state: GenieState, text: str = "") -> bool:
     after an order was placed, declined or refused, or after a turn that ended without a cart
     of its own (an empty search, the model's question)."""
     prev = state.get("outcome")
-    answering = state.get("offered_repeats") or state.get("offered_replace")
+    answering = (
+        state.get("offered_repeats") or state.get("offered_replace") or state.get("offered_total")
+    )
     if prev == "asked_question" and answering:
         return False
     if prev in _AWAITING or state.get("order_open"):
@@ -479,11 +506,16 @@ def node_extract_constraints(state: GenieState) -> dict[str, Any]:
     current = SessionConstraints.from_dict(state.get("constraints"))
     if new:  # an earlier order's budget, time and spice do not carry over; diet and allergens do
         current = current.for_next_order()
-    merged = current.merge(extract_constraints(str(last)))
+    stated = extract_constraints(str(last))
+    merged = current.merge(stated)
     update: dict[str, Any] = {
         "constraints": merged.to_dict(),
         "tool_rounds": 0,
-        "turn": {"new_request": new, "cart_ask": asks_to_cart(str(last))},
+        "turn": {
+            "new_request": new,
+            "cart_ask": asks_to_cart(str(last)),
+            "limit_stated": stated.max_total is not None,
+        },
         "prev_outcome": state.get("outcome"),
         "outcome": "replied",
     }
@@ -693,6 +725,19 @@ async def node_triage(state: GenieState, runtime: Runtime[GenieContext]) -> Comm
         if classify_reply(text) == "yes":
             return Command(goto="replace_cart")
         return Command(goto="agent", update={"offered_replace": None})
+    if state.get("offered_total") and prev == "asked_question":
+        if accepts_total(text):
+            return Command(goto="raise_limit")
+        if classify_reply(text) == "no":
+            return Command(
+                goto=END,
+                update={
+                    "messages": [_say(KEEP_LIMIT_TEXT)],
+                    "offered_total": None,
+                    "outcome": "asked_question",
+                },
+            )
+        return Command(goto="agent", update={"offered_total": None})
     if offered and prev == "asked_question":
         pick = pick_option(text, offered)
         if isinstance(pick, int):
@@ -839,6 +884,53 @@ async def node_add_repeat(state: GenieState, runtime: Runtime[GenieContext]) -> 
     )
 
 
+KEEP_LIMIT_TEXT = "Okay, I'll keep your limit. Which dish or quantity should I change?"
+
+
+def _ask_total(cart: dict[str, Any], limit: Any) -> dict[str, Any]:
+    """The order is above the limit typed in chat: ask, naming the real total, and remember it
+    so that a yes allows exactly that much."""
+    msg = _say(
+        f"Your order is {cart_line(cart)}, above your limit of {_rupees(limit)}. "
+        "Go ahead anyway, or tell me what to change?"
+    )
+    return {
+        "messages": [msg],
+        "outcome": "asked_question",
+        "offered_total": math.ceil(float(cart["total"])),
+        "order_open": True,
+    }
+
+
+async def node_raise_limit(state: GenieState, runtime: Runtime[GenieContext]) -> Command[Any]:
+    """The user agreed to a total above the limit they typed: the limit becomes exactly that
+    total, for this order only, and the normal confirmation follows. Nothing is ordered here,
+    and diet and allergens are injected as always."""
+    ctx = runtime.context
+    constraints = replace(
+        SessionConstraints.from_dict(state.get("constraints")), max_total=state["offered_total"]
+    )
+    update: dict[str, Any] = {"constraints": constraints.to_dict(), "offered_total": None}
+    pv = await _traced_call(ctx.gateway, "preview_order", inject("preview_order", {}, constraints))
+    if pv.ok:
+        return Command(
+            goto="present_preview",
+            update={**update, "pending_preview": pv.body, "high_value_confirmed": False},
+        )
+    if pv.error_code == "OVER_MAX_TOTAL":  # the cart grew since the question: ask again
+        cart = await _traced_call(ctx.gateway, "view_cart", {})
+        if cart.ok and cart.body.get("items"):
+            return Command(
+                goto=END, update={**update, **_ask_total(cart.body, constraints.max_total)}
+            )
+    err = pv.body.get("error") or {}
+    msg = _say(
+        f"I could not prepare that order: {err.get('message', 'unknown error')} "
+        "Tell me what you'd like to change."
+    )
+    return Command(goto=END, update={**update, "messages": [msg], "outcome": "replied"})
+
+
 async def node_agent(state: GenieState, runtime: Runtime[GenieContext]) -> dict[str, Any]:
     ctx = runtime.context
     tools = await ctx.gateway.tool_schemas()
@@ -964,6 +1056,14 @@ async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
         _emit("tool_result", {"name": name, "ok": result.ok, "summary": _summary(name, result)})
         if result.ok and name == "add_to_cart" and args:
             cart_changed, last_cart = True, result.body
+            lines = lines_of(list(result.body.get("items") or []))
+            if lines != turn.get("lines"):
+                # A different cart deserves a new preview: a refusal of the old one ("above
+                # the limit") says nothing about it. Tool rounds still bound the retries.
+                turn["lines"] = lines
+                for k in [k for k in failed if json.loads(k)[0] == "preview_order"]:
+                    old = (failed.pop(k).get("error") or {}).get("code")
+                    codes = [x for x in codes if x != old]
             dish = _dish(args)
             if dish and dish not in added and args.get("quantity", 1) != 0:
                 added.append(dish)
@@ -978,6 +1078,14 @@ async def node_tools(state: GenieState, runtime: Runtime[GenieContext]) -> dict[
                 turn["error"] = result.body.get("error") or {"code": code}
                 if repeated or code in codes:  # the same failure again: the model is looping
                     stop = "loop"
+                if (
+                    code == "OVER_MAX_TOTAL"
+                    and not turn.get("new_request")
+                    and not turn.get("limit_stated")
+                ):
+                    # The user's own edit ("make it two") passed their earlier limit: their
+                    # call. For a new request or a new limit the model looks for cheaper food.
+                    stop = "over_limit"
                 codes.append(code)
             elif repeated:
                 stop = "loop"
@@ -1031,11 +1139,13 @@ async def node_stop(state: GenieState, runtime: Runtime[GenieContext]) -> dict[s
         return _ask_replace(turn.get("mismatch") or {})
     cart = await ctx.gateway.call("view_cart", {})
     _log_tool("view_cart", {}, cart)
-    text = stop_text(
-        cart.body if cart.ok else None,
-        (state.get("turn") or {}).get("error"),
-        SessionConstraints.from_dict(state.get("constraints")),
-    )
+    constraints = SessionConstraints.from_dict(state.get("constraints"))
+    error = turn.get("error") or {}
+    limit = constraints.max_total
+    total = float(cart.body.get("total") or 0) if cart.ok else 0.0
+    if error.get("code") == "OVER_MAX_TOTAL" and limit and total > limit:
+        return _ask_total(cart.body, limit)
+    text = stop_text(cart.body if cart.ok else None, turn.get("error"), constraints)
     return {"messages": [_say(text)], "outcome": "replied"}
 
 
@@ -1300,7 +1410,12 @@ async def node_place(state: GenieState, runtime: Runtime[GenieContext]) -> Comma
 def build_graph(checkpointer: Any, store: Any = None) -> Any:
     g = StateGraph(GenieState, context_schema=GenieContext)
     g.add_node("extract_constraints", node_extract_constraints)
-    g.add_node("triage", node_triage, destinations=("agent", "add_repeat", "replace_cart", END))
+    g.add_node(
+        "triage",
+        node_triage,
+        destinations=("agent", "add_repeat", "replace_cart", "raise_limit", END),
+    )
+    g.add_node("raise_limit", node_raise_limit, destinations=("present_preview", END))
     g.add_node("add_repeat", node_add_repeat, destinations=("present_preview", END))
     g.add_node("replace_cart", node_replace_cart, destinations=("present_preview", END))
     g.add_node("agent", node_agent)

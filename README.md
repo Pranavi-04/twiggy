@@ -361,6 +361,10 @@ a plain "yes" to a confirmation built from the preview itself, and a second "yes
 - **Constraints from the chat.** "No peanuts", "under 300", "in 30 minutes" or "I'm vegetarian"
   are read deterministically from each message and added to every tool call. They only ever
   make the profile stricter.
+- **Going over a limit you typed.** If "make it two" takes the order above an earlier "under 300",
+  Genie names the total and asks "Go ahead anyway?". A yes allows exactly that total for this
+  order, and the normal confirmation still follows. For a new request it looks for something
+  cheaper first.
 - **Hinglish.** Genie understands Hindi written in English letters ("mujhe kuch teekha chahiye,
   peanut mat daalna, 300 ke andar") and replies in English. The rules for allergies, limits and
   consent read it too ([hinglish.py](backend/app/genie/hinglish.py)). Hindi "do" also means
