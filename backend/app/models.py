@@ -134,6 +134,11 @@ class Dish(Base):
         CheckConstraint(_in("veg_type", VEG_TYPES), name="veg_type_valid"),
         CheckConstraint("spice_level BETWEEN 0 AND 5", name="spice_range"),
         CheckConstraint("price_paise > 0", name="price_positive"),
+        CheckConstraint(
+            "meal_slots <@ ARRAY['breakfast', 'lunch', 'snack', 'dinner', 'late_night']",
+            name="meal_slots_valid",
+        ),
+        CheckConstraint("weather_tags <@ ARRAY['rain', 'hot', 'cold']", name="weather_tags_valid"),
         Index("ix_dishes_allergens", "allergens", postgresql_using="gin"),
         Index(
             "ix_dishes_name_trgm",
@@ -157,6 +162,11 @@ class Dish(Base):
     prep_minutes: Mapped[int] = mapped_column(SmallInteger)
     rating: Mapped[float] = mapped_column(Numeric(2, 1, asdecimal=False))
     is_available: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    # When people like to eat it (services/dish_tags.py). Only orders the suggestions. An empty
+    # tagged_at means the model has not looked at it yet.
+    meal_slots: Mapped[list[str]] = mapped_column(ARRAY(Text), default=list, server_default="{}")
+    weather_tags: Mapped[list[str]] = mapped_column(ARRAY(Text), default=list, server_default="{}")
+    tagged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 # --- Cart, preview, orders ------------------------------------------------------------------

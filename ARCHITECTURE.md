@@ -150,7 +150,7 @@ the one shared thing, so they check membership instead (§8):
 | Table | Key | What it holds, and the constraints that matter |
 |---|---|---|
 | `restaurants` | `id` (dataset id, `R001`) | Catalogue. `description_raw` (audit only, never served) and `description_safe` (§7), `injection_flag` and reasons, `is_open`, hours. Index on `(city, is_open)`. |
-| `dishes` | `id` (`D0001`) | Catalogue. `price_paise > 0`, `spice_level` 0–5, `veg_type` checked. `allergens_declared` (from the dataset) and `allergens` (declared + found in the name), with a GIN index; trigram index on `name` for search. |
+| `dishes` | `id` (`D0001`) | Catalogue. `price_paise > 0`, `spice_level` 0–5, `veg_type` checked. `allergens_declared` (from the dataset) and `allergens` (declared + found in the name), with a GIN index; trigram index on `name` for search. `meal_slots` and `weather_tags` (checked against fixed lists) are filled in once by the model and only order the suggestions; an empty `tagged_at` means not tagged yet. |
 | `users` | `id` (uuid) | `email` unique and nullable (test users have none), `password_hash` (argon2), `is_eval`. |
 | `profiles` | `user_id` | One per user: city, location, `diet` (checked), `allergens`, `custom_allergens`, `budget_paise`. Read fresh on every call, so an edit applies at once. |
 | `auth_tokens` | `token_hash` (SHA-256) | The raw `twg_…` token is never stored. `kind` (web, mcp, eval), `expires_at`, `revoked_at`, plus a separate public `id` for listing and revoking. |
@@ -348,6 +348,7 @@ hear itself.
 | **Stateless MCP** (`stateless_http`, JSON responses) | Any request can hit any worker, and clients need no session handling; all state is in Postgres | No server-pushed MCP notifications; clients poll `track_order` (the web app streams over SSE instead) |
 | **Opaque bearer tokens** (`twg_` + 256 random bits, stored as SHA-256) | One token works for REST and MCP; tokens are revocable and expire; a database leak exposes no usable tokens; test tokens can be issued instantly | No OAuth flow: Claude Desktop needs the `mcp-remote` bridge, and claude.ai custom connectors aren't supported |
 | **One cart, one restaurant**, switching asks first and the old cart is kept | Every "yes" maps to one total, one kitchen and one ETA; nothing is emptied without the user agreeing, and the old cart is one tap away | Ordering from two restaurants means two orders |
+| **The model tags each dish once**, in the background, for suggestions | Reads need no model call, so the cost grows with distinct dish names, not with users. Saving a dish never waits for the model, and a wrong tag cannot affect safety | A new dish is untagged for up to a minute, and nothing learns from real orders yet |
 | **Rules in code, not prompts** | Deterministic, testable, and identical for every client | Each new rule needs code and tests, not a prompt edit |
 | **Rule-based constraint parsing** | "No peanuts" can never be forgotten by a model | Unusual phrasings fall through to the model, though the server still enforces the profile |
 | **Hinglish by phrase rules** | Allergies and consent stay deterministic, and "do" (two, or give) is never guessed as a yes | New phrasings need new rules; Hindi script is refused rather than guessed |

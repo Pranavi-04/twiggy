@@ -1,10 +1,14 @@
 """What to suggest for the time of day and the weather. Pure rules, no I/O.
 
+Dishes the model has tagged (services/dish_tags.py) are picked by their tags. The lists here
+fill in when too few tagged dishes fit, for example before tagging has run.
+
 Dish names are base names from the catalogue ("Pav Bhaji", not "Pav Bhaji (Large)"). A test
 checks that each one exists in the dataset.
 """
 
 import re
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Literal
 
@@ -12,6 +16,8 @@ from app.domain.hours import IST
 
 Slot = Literal["breakfast", "lunch", "snack", "dinner", "late_night"]
 Weather = Literal["rain", "hot", "cold", "normal"]
+
+WEATHER_TAGS: tuple[str, ...] = ("rain", "hot", "cold")  # "normal" needs no tag
 
 HOT_C = 32.0
 COLD_C = 15.0
@@ -101,6 +107,13 @@ def weather_kind(wmo_code: int, temperature_c: float) -> Weather:
 def dish_names(slot: Slot, weather: Weather) -> list[str]:
     """Base dish names, best fit first, without repeats."""
     return list(dict.fromkeys(BY_WEATHER.get((weather, slot), ()) + BY_SLOT[slot]))
+
+
+def weather_fit(tags: Sequence[str], weather: Weather) -> int:
+    """Lower is better: suits this weather, suits any weather, suits some other weather."""
+    if weather == "normal" or weather in tags:
+        return 0
+    return 2 if tags else 1
 
 
 def base_name(name: str) -> str:

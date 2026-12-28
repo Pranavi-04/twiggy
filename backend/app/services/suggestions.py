@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clock import clock
-from app.domain.suggest import base_name, dish_names, headline, slot_at
+from app.domain.suggest import base_name, dish_names, headline, slot_at, weather_fit
 from app.models import Dish, Restaurant
 from app.schemas import format_rupees
 from app.schemas_commerce import SuggestedDish, SuggestionsOut
@@ -27,14 +27,23 @@ async def suggestions(session: AsyncSession, ctx: UserContext) -> SuggestionsOut
     best: dict[str, tuple[Dish, Restaurant]] = {}
     for dish, r in rows.all():
         name = base_name(dish.name)
-        if name not in wanted or name in best or not restaurant_is_open(r):
+        if name in best or not (slot in dish.meal_slots or name in wanted):
+            continue
+        if not restaurant_is_open(r):
             continue
         if ctx.budget_paise is not None and dish.price_paise > ctx.budget_paise:
             continue
         if violations_for(dish, ctx.restrictions):
             continue
         best[name] = (dish, r)
-    picks = [best[n] for n in wanted if n in best][:TOP]
+    # Tagged dishes first, the best fit for the weather leading (the sort keeps the order by
+    # rating). The hand-written lists fill what is left.
+    tagged = sorted(
+        (n for n, (d, _) in best.items() if slot in d.meal_slots),
+        key=lambda n: weather_fit(best[n][0].weather_tags, kind),
+    )
+    names = dict.fromkeys(tagged + [n for n in wanted if n in best])
+    picks = [best[n] for n in names][:TOP]
     return SuggestionsOut(
         headline=headline(slot, kind, ctx.city),
         slot=slot,

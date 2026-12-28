@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     # Weather for the suggestions on the empty chat (Open-Meteo, no key). Sends only the city
     # centre. When off or unreachable, suggestions follow the time of day alone.
     weather_enabled: bool = True
+    # The model labels each new dish once with the meals and weather it suits. When off, or
+    # without a model, suggestions use the hand-written lists in domain/suggest.py.
+    dish_tagging_enabled: bool = True
+    dish_tagging_interval_seconds: float = 60.0  # how often to look for new dishes
 
     # Admin endpoints (toggle a restaurant open/closed for tests). Disabled when empty.
     admin_token: str = ""
