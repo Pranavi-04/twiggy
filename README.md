@@ -233,7 +233,7 @@ pytest, Playwright, ruff, mypy, GitHub Actions CI, Docker, Railway.
 | Path | What's there |
 |---|---|
 | [backend/app/domain/](backend/app/domain/) | Pure rules: allergens, diet, ETA, geo, opening hours, injection scan, safety, time and weather suggestions |
-| [backend/app/services/](backend/app/services/) | Cart, catalog, orders, group orders, usuals, suggestions, weather, live events, order simulator |
+| [backend/app/services/](backend/app/services/) | Cart, catalog, orders, group orders, usuals, suggestions, dish tags, weather, live events, order simulator |
 | [backend/app/api/](backend/app/api/) | REST routes, including [eval.py](backend/app/api/eval.py) (test tokens) |
 | [backend/app/mcp_server.py](backend/app/mcp_server.py) | The MCP server and tool definitions |
 | [backend/app/genie/](backend/app/genie/) | The agent: graph, constraint extraction, Hinglish, vagueness check, LLM fallbacks |
@@ -414,6 +414,13 @@ its budget and orderable now. The web app shows them on an empty chat; tapping o
 it. The weather comes from [Open-Meteo](https://open-meteo.com) (no key; check its terms before
 commercial use). Only the city centre is sent, never an address. If it is off
 (`WEATHER_ENABLED=false`) or unreachable, suggestions follow the time of day alone.
+
+The model decides once per dish which meals and weather it suits, and the answer is stored on the
+dish (`meal_slots`, `weather_tags`), so showing suggestions needs no model call. A background task
+([dish_tags.py](backend/app/services/dish_tags.py)) checks for new or renamed dishes every minute.
+Sizes and restaurants share tags, so the 3,000 dishes are 47 names and take 2 calls. Until a dish
+is tagged, or without an LLM key (`DISH_TAGGING_ENABLED=false` also turns it off), hand-written
+lists fill in. Tags only order the suggestions: diet, allergens and budget are still checked in code.
 
 ### Voice
 

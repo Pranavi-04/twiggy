@@ -17,6 +17,7 @@ from app.genie.llm import LiteLLMClient
 from app.genie.service import Genie, open_checkpointer, open_store
 from app.logs import RequestIdMiddleware, configure_logging
 from app.mcp_server import mcp, mcp_app
+from app.services.dish_tags import run_tagger
 from app.services.live import hub as live_hub
 from app.services.simulator import run_simulator
 from app.web import router as web_router
@@ -35,6 +36,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         tasks = []
         if settings.simulator_enabled:
             tasks.append(asyncio.create_task(run_simulator(SessionLocal, stop)))
+        # Gemini needs its key here; any other provider reads its own env var.
+        has_model = bool(settings.gemini_api_key) or not settings.genie_model.startswith("gemini/")
+        if settings.dish_tagging_enabled and has_model:
+            tasks.append(asyncio.create_task(run_tagger(SessionLocal, LiteLLMClient(), stop)))
         if settings.live_events_enabled:
             tasks.append(asyncio.create_task(live_hub.run(settings.database_url, stop)))
         yield

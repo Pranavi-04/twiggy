@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from sqlalchemy import case
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -201,7 +202,10 @@ async def _upsert(
         for start in range(0, len(rows), 500):
             chunk = rows[start : start + 500]
             stmt = insert(model).values(chunk)
-            update = {c: stmt.excluded[c] for c in chunk[0] if c != "id"}
+            update: dict[str, Any] = {c: stmt.excluded[c] for c in chunk[0] if c != "id"}
+            if model is Dish:  # a renamed dish may suit other times: tag it again
+                same = Dish.name == stmt.excluded.name
+                update["tagged_at"] = case((same, Dish.tagged_at), else_=None)
             await conn.execute(stmt.on_conflict_do_update(index_elements=["id"], set_=update))
 
 
